@@ -357,6 +357,7 @@ static MAPPED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::A
 
 /// New memory (made with [`not_resident`]) is resident when this returns.
 pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
+    image_fence::allocated(object);
     if !wait_resident() {
         return Ok(());
     }
@@ -4020,6 +4021,7 @@ fn late_line(frames: f64) {
 
 pub(crate) mod aside;
 pub(crate) mod awake;
+pub(crate) mod image_fence;
 mod card_steps;
 mod write_pages;
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -6190,6 +6192,7 @@ impl Host {
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
+                image_fence::sending(*submitted);
                 let mut from = 0;
                 for to in cuts.into_iter().chain([lists.len()]) {
                     self.queue.ExecuteCommandLists(&lists[from..to]);
@@ -6252,6 +6255,7 @@ impl Host {
             let started = crate::clock::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
+                image_fence::sending(*submitted);
                 self.queue.ExecuteCommandLists(group);
                 self.card_sent(&self.fence, *submitted);
                 let waited = self
@@ -9856,6 +9860,7 @@ impl Meter {
                     crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
                 );
                 crate::tiles::status();
+                image_fence::status();
                 {
                     let [queued, due, away, partly, oldest] =
                         [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_TEXTURES_QUEUE[i].load(Ordering::Relaxed));

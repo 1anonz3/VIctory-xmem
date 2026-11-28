@@ -72,6 +72,44 @@ static TRACKING: AtomicBool = AtomicBool::new(false);
 
 static KEPT: Mutex<Vec<((usize, usize, usize), Vec<u8>)>> = Mutex::new(Vec::new());
 
+struct Pool {
+    by_size: std::collections::BTreeMap<u64, Vec<ID3D12Resource>>,
+    bytes: u64,
+}
+
+static POOL: Mutex<Pool> = Mutex::new(Pool { by_size: std::collections::BTreeMap::new(), bytes: 0 });
+
+fn pooled(size: u64) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    (1..=1 << 20).contains(&size) && *ON.get_or_init(|| crate::switch::on("VICTORY_RECYCLE_READBACK"))
+}
+
+fn ready_buffer(size: u64) -> Option<ID3D12Resource> {
+    if !pooled(size) {
+        return None;
+    }
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let group = pool.by_size.get_mut(&size)?;
+    let buffer = group.pop()?;
+    if group.is_empty() {
+        pool.by_size.remove(&size);
+    }
+    pool.bytes -= size.next_multiple_of(65536);
+    Some(buffer)
+}
+
+fn recycle(size: u64, buffer: ID3D12Resource) {
+    if !pooled(size) {
+        return;
+    }
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let charge = size.next_multiple_of(65536);
+    if pool.bytes + charge <= 32 << 20 {
+        pool.bytes += charge;
+        pool.by_size.entry(size).or_default().push(buffer);
+    }
+}
+
 static WAITING: Mutex<Vec<Back>> = Mutex::new(Vec::new());
 static WAITS: AtomicBool = AtomicBool::new(false);
 
@@ -142,6 +180,7 @@ impl Target {
 /// The readback resources and the allocation the pixels belong to.
 pub(crate) struct Back {
     buffer: ID3D12Resource,
+    size: u64,
     footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     rows: Vec<u32>,
     mips: u32,
@@ -192,7 +231,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
             .checked_mul(u64::from(format.Depth))?;
         total = total.max(footprint.Offset.checked_add(pitched)?);
     }
-    let buffer = host.read_back_buffer(total)?;
+    let buffer = ready_buffer(total).or_else(|| host.read_back_buffer(total))?;
     for (i, footprint) in footprints.iter().enumerate() {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -209,7 +248,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
         // SAFETY: an open list; the texture is in the copy-source state.
         unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
-    Some(Back { buffer, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
+    Some(Back { buffer, size: total, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
 }
 
 impl Back {
@@ -252,8 +291,9 @@ pub(crate) fn flush() {
         WAITS.store(false, Ordering::Release);
         std::mem::take(&mut *waiting)
     };
-    for back in &backs {
-        put(back);
+    for back in backs {
+        put(&back);
+        recycle(back.size, back.buffer);
     }
 }
 

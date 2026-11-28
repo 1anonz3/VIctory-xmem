@@ -543,6 +543,28 @@ thread_local! {
 /// Calls `f` with `size` bytes of this thread's read buffer (their
 /// contents are whatever the last texture left).
 fn with_read<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+    static SHARED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *SHARED.get_or_init(|| std::env::var_os("VICTORY_READ_POOL").is_some_and(|v| v == "1")) {
+        const LOCAL: usize = 64 << 10;
+        if size <= LOCAL {
+            return READ.with(|read| {
+                let mut read = read.borrow_mut();
+                if read.len() < size { read.resize(LOCAL, 0); }
+                f(&mut read[..size])
+            });
+        }
+        type Pair = std::sync::Mutex<[Option<Box<[u8]>>; 2]>;
+        static BINS: [Pair; 8] = [const { Pair::new([None, None]) }; 8];
+        if size > 16 << 20 { return f(&mut vec![0; size]); }
+        let width = size.next_power_of_two();
+        let bin = &BINS[(width.ilog2() - 17) as usize];
+        let available = bin.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().find_map(Option::take);
+        let mut block = available.unwrap_or_else(|| vec![0; width].into_boxed_slice());
+        let result = f(&mut block[..size]);
+        let mut pair = bin.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = pair.iter_mut().find(|s| s.is_none()) { *slot = Some(block); }
+        return result;
+    }
     READ.with(|read| {
         let mut read = read.borrow_mut();
         if read.len() < size {
@@ -739,12 +761,10 @@ pub(crate) fn forget(resource: usize) {
         map.remove(&resource);
     }
     let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(set) = set.as_mut() {
-        set.remove(&resource);
-    }
+    let written = set.as_mut().is_some_and(|set| set.remove(&resource));
     // Its memory may be given to other textures now (run 177: most of the
     // "HERO LEAD" lines were views in memory a released texture had held).
-    HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, d| d.5 != resource);
+    if written { HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, d| d.5 != resource); }
     let mut through = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(through) = through.as_mut() {
         through.remove(&resource);
@@ -919,6 +939,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         staging,
         copy,
         resource: resource as usize,
+        _placed: crate::resource::Placed::for_upload(resource),
         on_demand,
         card: None,
     });
@@ -946,6 +967,7 @@ pub(crate) struct PreludeUpload {
     pub(crate) staging: Arc<Staging>,
     pub(crate) copy: Arc<crate::resource::HostTexture>,
     resource: usize,
+    _placed: Option<crate::resource::Placed>,
     on_demand: Option<crate::resource::OnDemand>,
 }
 

@@ -2965,7 +2965,7 @@ impl State {
             let Some(view) = crate::descriptor::view(handle) else { continue };
             n[1] += 1;
             let placed = crate::descriptor::host::placed_texture(&view);
-            let resource = match placed.as_ref().or(Some(&view)) {
+            let resource = match placed.as_deref().or(Some(&view)) {
                 Some(&View::Shader(resource, _)) => resource as This,
                 _ => continue,
             };
@@ -3151,7 +3151,7 @@ impl State {
                 Some(View::Placed(false, resource, desc)) if resource[0] != 1 => {
                     let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                     match crate::resource::placed_known(address, &resource) {
-                        Some(texture) => crate::resource::copy_state(texture),
+                        Some(texture) => crate::resource::copy_state(texture.this()),
                         // No title texture was made for it: the pass never
                         // got as far as making one.
                         None => Some((0, crate::resource::placed_bytes(&resource).unwrap_or(0), address)),
@@ -3583,7 +3583,7 @@ impl State {
                 }
             };
             let placed = phase(&mut measure,3,|| view.as_ref().and_then(crate::descriptor::host::placed_texture));
-            let resource = match placed.as_ref().or(view.as_ref()) {
+            let resource = match placed.as_deref().or(view.as_ref()) {
                 Some(&View::Shader(resource, _)) => resource as This,
                 _ => {
                     at_once();
@@ -5573,7 +5573,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
 fn readable_inner(list: &HostList, kind: ResourceType, view: &View, precise: bool) {
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
-    let view = placed.as_ref().unwrap_or(view);
+    let view = placed.as_deref().unwrap_or(view);
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
     if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
@@ -5739,7 +5739,7 @@ fn view_state(view: Option<&View>) -> String {
         Some(View::Placed(false, r, d)) if r[0] != 1 => {
             let address = u64::from(d[10]) | u64::from(d[11]) << 32;
             let state = match crate::resource::texture_at_made(address, r) {
-                Some(this) => texture_state(this),
+                Some(this) => texture_state(this.this()),
                 None => format!(
                     "{}x{} f{} levels={} resource=none {}",
                     u64::from(r[4]) | u64::from(r[5]) << 32,

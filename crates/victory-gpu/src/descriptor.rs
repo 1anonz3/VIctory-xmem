@@ -1254,13 +1254,34 @@ fn constant_of(i: u32, generation: u32) -> View {
 
 /// A placed view's shape and its address.
 fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
-    let mut rest = [0u32; 14];
+    static CANONICAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    let mut resource = *resource;
+    let mut rest = [0; 14];
     rest[..10].copy_from_slice(&desc[..10]);
     rest[10..].copy_from_slice(&desc[12..]);
-    (
-        (unordered, *resource, rest),
-        u64::from(desc[10]) | u64::from(desc[11]) << 32,
-    )
+    if *CANONICAL.get_or_init(|| std::env::var_os("VICTORY_VIEW_SHAPES").is_some_and(|v| v == "1")) && matches!(resource[0], 1..=4) {
+        let last = match (unordered, desc[1]) {
+            (false, 1 | 3 | 10) => 9,
+            (false, 2 | 8 | 9) => 7,
+            (false, 4) => 8,
+            (false, 5) => 10,
+            (false, 6) => 4,
+            (false, 7 | 11) => 6,
+            (true, 1) => 9,
+            (true, 2) => 3,
+            (true, 3 | 8) => 5,
+            (true, 4 | 7) => 4,
+            (true, 5) => 6,
+            (true, 6) => 2,
+            _ => return ((unordered, resource, rest), address),
+        };
+        resource[1] = 0;
+        resource[13] = 0;
+        if !unordered { rest[3] = 0; }
+        rest[last..10].fill(0);
+    }
+    ((unordered, resource, rest), address)
 }
 
 /// The record words that name the view of placed memory at `address` with

@@ -48,6 +48,8 @@ pub mod frame;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
 #[cfg(windows)]
+mod port_heap;
+#[cfg(windows)]
 mod host;
 #[cfg(windows)]
 mod indirect;

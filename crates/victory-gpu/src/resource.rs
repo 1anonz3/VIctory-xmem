@@ -1146,6 +1146,8 @@ enum Backing {
     },
     /// Memory the title mapped itself, at this address.
     Address(*mut u8),
+    #[cfg(windows)]
+    Viewed(*mut u8),
 }
 
 impl Drop for Backing {
@@ -1473,6 +1475,9 @@ pub(crate) fn want_level(this: This, first: u32) {
     r.host.grown.store(true, Relaxed);
     HELD[2].fetch_add(1, Relaxed);
     if let Some(old) = made.take() {
+        if resident_sweep() && old.0.filled {
+            sweep_members().remove(&(this as usize));
+        }
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
     }
 }
@@ -1494,6 +1499,19 @@ static TEXTURES: std::sync::Mutex<std::collections::BTreeSet<usize>> =
 #[cfg(windows)]
 fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize>> {
     TEXTURES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(windows)]
+fn resident_sweep() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_RESIDENT_SWEEP"))
+}
+
+#[cfg(windows)]
+fn sweep_members() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize>> {
+    static MEMBERS: std::sync::Mutex<std::collections::BTreeSet<usize>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    MEMBERS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The title textures the host renders to or writes (targets, depth,
@@ -1806,6 +1824,9 @@ fn hosted_for(this: This, make: bool, fit: Option<(u32, &std::cell::Cell<bool>)>
         }
         host.filled = fills(&r.desc);
         if host.filled {
+            if resident_sweep() {
+                sweep_members().insert(this as usize);
+            }
             KINDS[0].fetch_add(1, Relaxed);
             KINDS[1].fetch_add(host.bytes, Relaxed);
         }
@@ -1973,13 +1994,13 @@ fn room_percent() -> u64 {
 /// made for a view of memory at `address` with the resource description
 /// `desc`, if there is one ([`texture_at`] makes it; this does not).
 #[cfg(windows)]
-pub(crate) fn placed_known(address: u64, desc: &[u32; 14]) -> Option<This> {
+pub(crate) fn placed_known(address: u64, desc: &[u32; 14]) -> Option<Placed> {
     // Without the filler words and with them: whichever `texture_at` keeps.
     let mut key = *desc;
     key[1] = 0;
     key[13] = 0;
     let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    map.get(&(address, key)).or_else(|| map.get(&(address, *desc))).map(|&r| r as This)
+    map.get(&(address, key)).or_else(|| map.get(&(address, *desc))).map(|&r| Placed::retain(r as This))
 }
 
 /// For the card accounting line: whether title texture `this` has a host
@@ -2268,7 +2289,9 @@ pub(crate) fn let_go_idle() {
         KINDS[1].load(Relaxed)/4
     } else { 0 };
     if most != u64::MAX {
-        for &at in all.iter() {
+        let members = resident_sweep().then(sweep_members);
+        let eligible = members.as_deref().unwrap_or(&*all);
+        for &at in eligible {
             // SAFETY: as below.
             let r = unsafe { &*(at as *const Resource) };
             let used = r.host.used.load(Relaxed);
@@ -2279,6 +2302,7 @@ pub(crate) fn let_go_idle() {
                 by_age.push(((u64::from(second) << 32) | (used & 0xffff_ffff), at));
             }
         }
+        drop(members);
         by_age.sort_unstable();
     }
     // Without one, while textures are kept for minutes, a part of them at
@@ -2344,6 +2368,9 @@ pub(crate) fn let_go_idle() {
                     // No resident copy remains to visit or sort on the next
                     // sweep. hosted() sets this again on reconstruction.
                     if protected { r.host.used.store(0, Relaxed); }
+                }
+                if resident_sweep() {
+                    sweep_members().remove(&at);
                 }
                 r.host.gone.store(true, Relaxed);
                 made.take()
@@ -2657,10 +2684,12 @@ pub(crate) fn stream_admission() -> bool {
 #[cfg(windows)]
 pub(crate) fn in_existing_heap(v: crate::descriptor::View) -> Option<(std::sync::Arc<HostTexture>,bool)> {
     use crate::descriptor::View;
+    let placed;
     let (this, first) = match v {
         View::Placed(false, d, v) if d[0] != BUFFER && lazy() => {
             let address = u64::from(v[10]) | u64::from(v[11]) << 32;
-            (texture_at(address, &d)?, first_mip(&v))
+            placed = texture_at(address, &d)?;
+            (placed.this(), first_mip(&v))
         }
         View::Shader(r, _) if r != 0 => (r as This, 0),
         _ => return None,
@@ -2931,6 +2960,8 @@ impl Resource {
                     .add(offset as usize)
             },
             Backing::Address(at) => at,
+            #[cfg(windows)]
+            Backing::Viewed(at) => at,
         }
     }
 }
@@ -2982,7 +3013,7 @@ fn hand_out_resource(
     if desc.dimension != BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         textures().insert(at);
-        crate::texback::replaced(resource.data() as usize);
+        if !matches!(resource.backing, Backing::Viewed(_)) { crate::texback::replaced(resource.data() as usize); }
         if !fills(&desc) {
             TARGETS_AT
                 .lock()
@@ -3010,7 +3041,13 @@ impl Drop for Resource {
             let address = std::ptr::from_ref::<Resource>(self) as usize;
             crate::texback::released(address);
             crate::texlate::gone(address);
-            textures().remove(&address);
+            {
+                let mut all = textures();
+                if resident_sweep() && fills(&self.desc) {
+                    sweep_members().remove(&address);
+                }
+                all.remove(&address);
+            }
             if !fills(&self.desc) {
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
                 let at = self.data() as u64;
@@ -3193,54 +3230,90 @@ pub(crate) extern "system" fn create_at_address(
         layout,
         "resource at an address"
     );
-    const COMMON: u32 = 0;
-    const DEFAULT: HeapProperties = HeapProperties {
-        kind: 1,
-        cpu_pages: 0,
-        pool: 0,
-        creation_nodes: 1,
-        visible_nodes: 1,
-    };
-    hand_out_resource(
-        desc,
-        DEFAULT,
-        0,
-        Backing::Address(address as *mut u8),
-        COMMON,
-        clear,
-        iid,
-        out,
-    )
+    hand_out_at(desc, Backing::Address(address as *mut u8), clear, iid, out)
+}
+
+fn hand_out_at(desc: ResourceDesc, backing: Backing, clear: *const c_void, iid: *const Iid, out: *mut This) -> HRESULT {
+    const DEFAULT: HeapProperties = HeapProperties { kind: 1, cpu_pages: 0, pool: 0, creation_nodes: 1, visible_nodes: 1 };
+    hand_out_resource(desc, DEFAULT, 0, backing, 0, clear, iid, out)
 }
 
 /// Textures the title placed in its own memory and views without a
 /// resource object (device 0x230, the title's streamed and
 /// interface textures), by address and description: a resource at that
 /// address, made the first time a draw reads one.
-/// The resource is kept for the run (views and lists name its address);
-/// its host texture is let go when nothing names it any more
-/// ([`let_go_idle`]) and made again on the next use.
 #[cfg(windows)]
 static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-/// The placed textures asked for with filler words set, as asked
-/// (address and description): for [`PLACED_TWINS`].
 #[cfg(windows)]
-static PLACED_RAW: std::sync::Mutex<std::collections::BTreeSet<(u64, [u32; 14])>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
+pub(crate) struct Placed(usize);
 
-/// Placed textures asked for a second time with other filler words in
-/// their description: each was a second resource and host copy before the
-/// filler was left out of the key ([`texture_at`]).
 #[cfg(windows)]
-static PLACED_TWINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+impl Placed {
+    pub(crate) fn retain(this: This) -> Self {
+        object::add_ref(this);
+        Self(this as usize)
+    }
 
-/// See [`PLACED_TWINS`].
+    pub(crate) fn for_upload(this: This) -> Option<Self> {
+        (placed_objects() && resource(this).host.placed.load(std::sync::atomic::Ordering::Relaxed)).then(|| Self::retain(this))
+    }
+
+    pub(crate) fn this(&self) -> This { self.0 as This }
+}
+
 #[cfg(windows)]
-#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
-pub(crate) fn placed_filler_twins() -> u64 {
-    PLACED_TWINS.load(std::sync::atomic::Ordering::Relaxed)
+impl Clone for Placed {
+    fn clone(&self) -> Self { Self::retain(self.this()) }
+}
+
+#[cfg(windows)]
+impl Drop for Placed {
+    fn drop(&mut self) { object::release_boxed::<Resource>(self.this()); }
+}
+
+#[cfg(windows)]
+pub(crate) fn placed_objects() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("VICTORY_PLACED_OBJECTS").is_some_and(|v| v == "1"));
+    *ON
+}
+
+#[cfg(windows)]
+fn trim_placed_later(length: usize) {
+    use std::sync::mpsc::{SyncSender,sync_channel};
+    const KEEP: usize = 65536;
+    static MISSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static WORKER: std::sync::OnceLock<Option<SyncSender<()>>> = std::sync::OnceLock::new();
+    if !placed_objects() || length <= KEEP || MISSES.fetch_add(1,std::sync::atomic::Ordering::Relaxed) % 32 != 0 { return; }
+    if let Some(sender) = WORKER.get_or_init(|| {
+        let (sender, receiver) = sync_channel(1);
+        std::thread::Builder::new().name("placed texture collection".into()).spawn(move || {
+            use std::ops::Bound::{Excluded,Unbounded};
+            let mut cursor = None;
+            let mut removed = Vec::with_capacity(64);
+            while receiver.recv().is_ok() {
+                for _ in 0..32 {
+                    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+                    if map.len() <= KEEP { break; }
+                    for _ in 0..64 {
+                        let next = cursor.and_then(|k| map.range((Excluded(k),Unbounded)).next()).or_else(|| map.first_key_value());
+                        let Some((&k,&v)) = next else { break; };
+                        cursor = Some(k);
+                        let r = resource(v as This);
+                        if r.object.owners() == 1 && fills(&r.desc) && r.host.made.try_lock().is_ok_and(|m| m.is_none()) && !crate::texture::host_wrote(v) {
+                            map.remove(&k);
+                            removed.push(Placed(v));
+                            if map.len() == KEEP { break; }
+                        }
+                    }
+                    drop(map);
+                    removed.clear();
+                }
+            }
+        }).ok()?;
+        Some(sender)
+    }) { let _ = sender.try_send(()); }
 }
 
 /// Width, height and format of texture `this` (`None` for a buffer), for
@@ -3292,13 +3365,13 @@ pub(crate) fn placed_bytes(desc: &[u32; 14]) -> Option<u64> {
 /// the description `desc`, if it has made one: never made here (for the
 /// frame listing, which must not count as a use).
 #[cfg(all(windows, feature = "diagnostics"))]
-pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
+pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<Placed> {
     let mut key = *desc;
     key[1] = 0;
     key[13] = 0;
     let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     let found = map.get(&(address, key)).or_else(|| map.get(&(address, *desc)))?;
-    Some(*found as This)
+    Some(Placed::retain(*found as This))
 }
 
 /// From which level on the title texture's host copy was filled, and from
@@ -3311,7 +3384,7 @@ pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Diges
 /// The resource for a texture placed at `address` with the resource
 /// description `desc` (as words), made on first use.
 #[cfg(windows)]
-pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
+pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<Placed> {
     // Words 1 and 13 of the description are the filler of its layout
     // (after the dimension, and at the end): the title leaves there what
     // its stack held, and two views of one texture that differed only in
@@ -3319,7 +3392,6 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     // that fills at world entry. They are not part of what a texture is.
     // `VICTORY_PLACED_FILLER=1`: kept in the key, as before.
     static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let raw = *desc;
     let mut key = *desc;
     if !*KEPT.get_or_init(|| std::env::var_os("VICTORY_PLACED_FILLER").is_some_and(|v| v == "1")) {
         key[1] = 0;
@@ -3327,24 +3399,8 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     }
     let desc = &key;
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    // How many resources the filler alone would have added (a count for
-    // the log: `placed_filler_twins`).
-    if raw != key {
-        let mut seen = PLACED_RAW.lock().unwrap_or_else(|e| e.into_inner());
-        if seen.insert((address, raw)) {
-            let others = seen.range((address, [0; 14])..=(address, [u32::MAX; 14])).filter(|(_, r)| {
-                let mut blank = *r;
-                blank[1] = 0;
-                blank[13] = 0;
-                blank == key
-            });
-            if others.count() > 1 {
-                PLACED_TWINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
-    }
     if let Some(&r) = map.get(&(address, *desc)) {
-        return Some(r as This);
+        return Some(Placed::retain(r as This));
     }
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
@@ -3352,15 +3408,9 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         return None;
     }
     let mut out = std::ptr::null();
-    let made = create_at_address(
-        std::ptr::null(),
-        address,
-        &d,
-        0,
-        std::ptr::null(),
-        &RESOURCE_IIDS[0],
-        &mut out,
-    );
+    if address == 0 { return None; }
+    let backing = if placed_objects() { Backing::Viewed(address as *mut u8) } else { Backing::Address(address as *mut u8) };
+    let made = hand_out_at(d, backing, std::ptr::null(), &RESOURCE_IIDS[0], &mut out);
     if made != S_OK {
         return None;
     }
@@ -3371,7 +3421,11 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         .host
         .placed
         .store(true, std::sync::atomic::Ordering::Relaxed);
-    Some(out)
+    let placed = Placed::retain(out);
+    let length = map.len();
+    drop(map);
+    trim_placed_later(length);
+    Some(placed)
 }
 
 pub(crate) extern "system" fn create_placed(
@@ -3496,6 +3550,8 @@ extern "system" fn gpu_address(this: This) -> u64 {
             Backing::Committed(ref m) => format!("committed, attributes {:?}", m.attributes),
             Backing::Placed { offset, .. } => format!("placed in a heap at {offset:#x}"),
             Backing::Address(_) => "at a title address".into(),
+            #[cfg(windows)]
+            Backing::Viewed(_) => "a view of title memory".into(),
         };
         ONCE[usize::from(r.desc.dimension == BUFFER)].call_once(|| {
             tracing::warn!(address = format_args!("{at:#x}"), backing, desc = ?r.desc, "a GPU address above 40 bits")
@@ -4848,7 +4904,8 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(placed_bytes_from(&desc, 0), Some(whole));
         // SAFETY: memory of our own that stays.
         let at = unsafe { VirtualAlloc(std::ptr::null(), whole as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
-        let texture = texture_at(at as u64, &desc).unwrap();
+        let lease = texture_at(at as u64, &desc).unwrap();
+        let texture = lease.this();
         want_level(texture, 2);
         let copy = host_copy(texture).unwrap();
         // SAFETY: a live texture.

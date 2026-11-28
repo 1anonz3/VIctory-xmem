@@ -50,6 +50,9 @@ pub struct Object {
 unsafe impl Sync for Object {}
 
 impl Object {
+    #[cfg(windows)]
+    pub(crate) fn owners(&self) -> u32 { self.refs.load(Ordering::Acquire) }
+
     pub(crate) const fn new<const N: usize>(table: &'static Table<N>) -> Self {
         Object {
             functions: table.0.as_ptr(),

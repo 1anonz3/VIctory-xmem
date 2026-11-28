@@ -375,15 +375,9 @@ pub(crate) static NEW_LATER: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 /// host texture is made here if it is not yet, as [`make`] would.
 fn begun_before(view: &View) -> Option<u64> {
     // (Resolved first: the texture made here, a moment ago, is the case.)
-    let shader = match view {
-        View::Placed(false, resource, _) if resource[0] != 1 => placed_texture(view)?,
-        View::Shader(..) => view.clone(),
-        _ => return None,
-    };
-    let View::Shader(resource, _) = shader else {
-        return None;
-    };
-    let texture = crate::resource::host_resource(resource as crate::object::This)?;
+    let placed = placed_texture(view);
+    let View::Shader(resource, _) = placed.as_deref().unwrap_or(view) else { return None; };
+    let texture = crate::resource::host_resource(*resource as crate::object::This)?;
     crate::pool::begun_before(texture)
 }
 
@@ -2506,7 +2500,7 @@ impl HostHeap {
             let Some(view) = view_at(key as u32, (key >> 32) as u32) else {
                 continue;
             };
-            if let Some(kept) = make(&view, self.at(slot)) {
+            if let Some(kept) = make_descriptor(&view, self.at(slot), None, true) {
                 self.put(slot);
                 self.keep(slot, kept);
                 remade += 1;
@@ -2651,10 +2645,13 @@ impl HostHeap {
             && index < self.count
             && !self.texture_slot_made_from(index, handle)
             && let Some(view) = super::view(handle)
-            && let Some(View::Shader(resource, _)) = placed_texture(&view).or(Some(view))
-            && crate::resource::buffer_bytes(resource as crate::object::This).is_none()
-            && crate::resource::host_resource(resource as crate::object::This).is_some_and(crate::pool::fresh)
-            && !crate::texture::ahead::there(resource as crate::object::This)
+            && {
+                let placed = placed_texture(&view);
+                matches!(placed.as_deref().unwrap_or(&view), View::Shader(r, _) if {
+                    let this = *r as crate::object::This;
+                    crate::resource::buffer_bytes(this).is_none() && crate::resource::host_resource(this).is_some_and(crate::pool::fresh) && !crate::texture::ahead::there(this)
+                })
+            }
         {
             return self.texture_slot_show_after(list, index, handle);
         }
@@ -2724,7 +2721,7 @@ impl HostHeap {
                     continue;
                 }
             }
-            if let Some(kept) = make(&view, self.at(f.index)) {
+            if let Some(kept) = make_descriptor(&view, self.at(f.index), None, true) {
                 #[cfg(feature = "diagnostics")]
                 note_before(f.index, shown, if f.late.is_some() { "shown after its upload" } else { "flip" });
                 self.put(f.index);
@@ -3158,6 +3155,7 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
+        if index < self.count { crate::host::image_fence::published(resource.as_ref()); }
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
@@ -3722,7 +3720,7 @@ impl HostHeap {
             let kept = if later {
                 None
             } else {
-                make_twinned(&view, self.at(index), self.twin(index))
+                make_descriptor(&view, self.at(index), self.twin(index), true)
             };
             if kept.is_none() && !self.sampler {
                 null_for(&view, self.at(index));
@@ -4788,6 +4786,7 @@ fn constant_twinned(
 
 /// Makes the host descriptor for `view` at `at`: the host resource it
 /// views, or `None` if it cannot.
+#[cfg(test)]
 fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
     make_twinned(view, at, None)
 }
@@ -4799,6 +4798,15 @@ fn make_twinned(
     view: &View,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+) -> Option<Kept> {
+    make_descriptor(view, at, twin, false)
+}
+
+fn make_descriptor(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    shared: bool,
 ) -> Option<Kept> {
     let host = host()?;
     let device = &host.device;
@@ -4836,6 +4844,7 @@ fn make_twinned(
             let resource = *resource as crate::object::This;
             if let Some(copy) = crate::resource::host_copy(resource) {
                 let texture = &copy.texture;
+                if shared { crate::host::image_fence::before(texture); }
                 // The title's views of textures with a stencil plane, as it
                 // describes them (format, dimension, component mapping, a
                 // pad, then first level, levels, plane): each distinct one
@@ -4962,19 +4971,21 @@ fn make_twinned(
                 }
                 None => texture,
             };
-            if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true) {
+            let texture = texture.clone();
+            if shared { crate::host::image_fence::before(&texture); }
+            if !fits(&texture, desc.as_mut().map(|d| &mut d.Format), true) {
                 return None;
             }
             // SAFETY: a live texture and a slot of our heap.
             unsafe {
                 device.CreateUnorderedAccessView(
-                    texture,
+                    &texture,
                     None::<&ID3D12Resource>,
                     desc.as_ref().map(std::ptr::from_ref),
                     at,
                 )
             };
-            Some(Some(texture.clone()))
+            Some(Some(texture))
         }
         View::Sampler(words) => {
             // SAFETY: 13 words in the host's layout.
@@ -4995,7 +5006,7 @@ fn make_twinned(
         }
         View::Placed(unordered, resource, desc) => {
             if let Some(view) = placed_texture(view) {
-                return make(&view, at);
+                return make_descriptor(&view, at, None, shared);
             }
             const BUFFER: u32 = 1;
             let memory = u64::from(desc[10]) | u64::from(desc[11]) << 32;
@@ -5282,7 +5293,7 @@ fn same_bytes(old: u64, new: u64) {
             return None;
         };
         let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-        crate::resource::texture_held(crate::resource::texture_at_made(address, resource)?)
+        crate::resource::texture_held(crate::resource::texture_at_made(address, resource)?.this())
     };
     let class = match kin(&old, &new) {
         Kin::Moved => 0,
@@ -5467,7 +5478,14 @@ fn same_placed_texture(a: &View, b: &View) -> bool {
 
 /// A shader view of a texture the title placed in memory itself, as a view
 /// of the resource made for that memory (on first use).
-pub(crate) fn placed_texture(view: &View) -> Option<View> {
+pub(crate) struct PlacedView { view: View, _lease: crate::resource::Placed }
+
+impl std::ops::Deref for PlacedView {
+    type Target = View;
+    fn deref(&self) -> &Self::Target { &self.view }
+}
+
+pub(crate) fn placed_texture(view: &View) -> Option<PlacedView> {
     const BUFFER: u32 = 1;
     let View::Placed(false, resource, desc) = view else {
         return None;
@@ -5477,8 +5495,8 @@ pub(crate) fn placed_texture(view: &View) -> Option<View> {
     }
     let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
     let texture = crate::resource::texture_at(address, resource)?;
-    crate::resource::want_level(texture, crate::resource::first_mip(desc));
-    Some(View::Shader(texture as usize, desc[..10].try_into().ok()))
+    crate::resource::want_level(texture.this(), crate::resource::first_mip(desc));
+    Some(PlacedView { view: View::Shader(texture.this() as usize, desc[..10].try_into().ok()), _lease: texture })
 }
 
 /// A null view of the kind `view` is, for a slot whose view the host

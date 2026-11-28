@@ -336,7 +336,8 @@ fn rest() -> u32 {
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
-    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(amd(device)), rest());
+    let parallel = rest() != 0 && std::env::var_os("VICTORY_CLAMP_PREFIX").is_some_and(|v| v == "1");
+    let source = &format!("#define WIDEST {}u\n#define REST {}\n#define PREFIX {}\n{source}", widest(amd(device)), rest(), u8::from(parallel));
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.

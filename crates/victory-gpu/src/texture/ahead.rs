@@ -356,7 +356,8 @@ mod tests {
         let at = unsafe { VirtualAlloc(std::ptr::null(), whole, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
         // SAFETY: as above.
         unsafe { (0..whole).for_each(|i| at.add(i).write((i * 13 + i / 509) as u8)) };
-        let texture = crate::resource::texture_at(at as u64, &desc).unwrap();
+        let lease = crate::resource::texture_at(at as u64, &desc).unwrap();
+        let texture = lease.this();
         crate::resource::want_level(texture, 0);
         let copy = crate::resource::host_copy(texture).unwrap();
         if !crate::pool::fresh(&copy.texture) {
