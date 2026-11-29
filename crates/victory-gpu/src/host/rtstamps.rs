@@ -146,18 +146,23 @@ fn start(list: &ID3D12GraphicsCommandList) -> Option<usize> {
     Some(pair)
 }
 
-pub(crate) struct Scope<'a>(&'a ID3D12GraphicsCommandList, usize, &'static str, u64);
+pub(crate) struct Scope<'a>(
+    Option<(&'a ID3D12GraphicsCommandList, usize, &'static str, u64)>,
+    #[allow(dead_code)] Option<super::tiles::Scope>,
+);
 
 impl Drop for Scope<'_> {
     fn drop(&mut self) {
-        after_weighted(
-            self.0,
-            Some(self.1),
-            Kind::Other,
-            self.2.as_ptr() as usize,
-            self.2,
-            self.3,
-        );
+        if let Some((list, pair, label, weight)) = self.0 {
+            after_weighted(
+                list,
+                Some(pair),
+                Kind::Other,
+                label.as_ptr() as usize,
+                label,
+                weight,
+            );
+        }
     }
 }
 
@@ -166,11 +171,16 @@ pub(crate) fn port<'a>(
     label: &'static str,
 ) -> Option<Scope<'a>> {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_PORT_TIMES").is_some_and(|v| v == "1")) {
+    let timed =
+        *ON.get_or_init(|| std::env::var_os("VICTORY_PORT_TIMES").is_some_and(|v| v == "1"));
+    if !timed && !super::tiles::open() {
         return None;
     }
     let list = get();
-    start(list).map(|pair| Scope(list, pair, label, 1))
+    let tile = super::tiles::scope(list, label);
+    let pair = if timed { start(list) } else { None };
+    (pair.is_some() || tile.is_some())
+        .then(|| Scope(pair.map(|pair| (list, pair, label, 1)), tile))
 }
 
 pub(crate) fn sample<'a>(
@@ -189,7 +199,7 @@ pub(crate) fn sample<'a>(
         return None;
     }
     let list = get();
-    start(list).map(|pair| Scope(list, pair, label, 32))
+    start(list).map(|pair| Scope(Some((list, pair, label, 32)), None))
 }
 
 /// The second stamp of the dispatch just recorded, and its pair read back.

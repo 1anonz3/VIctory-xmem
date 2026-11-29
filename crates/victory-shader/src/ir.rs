@@ -296,13 +296,16 @@ fn unspill(
             _ => None,
         };
         match (inst.name()?, v.dst?, v.src.as_slice()) {
+            // SGPRs s0-s105 (s105 was left out: `< 105`) and VCC (106/107: a scalar pair like any other; the
+            // console compiler parks it beside the rest, and one such save
+            // used to keep the whole VGPR from being unspilled).
             ("v_writelane_b32", Operand::Vector { reg, .. }, [Operand::Scalar { code, .. }, k])
-                if *code < 105 =>
+                if *code <= 105 || matches!(*code, VCC | 107) =>
             {
                 Some((true, reg, *code, lane(k)?))
             }
             ("v_readlane_b32", Operand::Scalar { code, .. }, [Operand::Vector { reg, .. }, k])
-                if code < 105 =>
+                if code <= 105 || matches!(code, VCC | 107) =>
             {
                 Some((false, *reg, code, lane(k)?))
             }
@@ -324,6 +327,9 @@ fn unspill(
         let fields = inst.fields(wave64);
         let park = parked(inst, &fields);
         let Ok(effects) = effects(inst, &fields, name, lanes, vgprs) else {
+            if crate::envs::var_os("VICTORY_WHY_UNSPILL").is_some() {
+                eprintln!("WHY-UNSPILL none: effects unknown for {name}");
+            }
             return Vec::new();
         };
         let mut codes = Vec::new();
@@ -386,6 +392,18 @@ fn unspill(
         } else {
             parks.len()
         };
+        if crate::envs::var_os("VICTORY_WHY_UNSPILL").is_some() && stores[reg] {
+            let first_name = first.and_then(|f| list[f].name()).unwrap_or("-");
+            let other_name = list[last].name().unwrap_or("?");
+            eprintln!(
+                "WHY-UNSPILL v{reg}: other use {other_name} at {last}, first save at {first:?} ({first_name}): {}",
+                if late {
+                    "from the first save on"
+                } else {
+                    "not parked"
+                }
+            );
+        }
         for park in &mut parks[..from] {
             if of(park).is_some() {
                 *park = None;
@@ -794,10 +812,12 @@ fn skipped_region(
     }
     // A saved value used here must have been defined during this walk.
     // With other entrances a loop could carry one from before the skip.
-    if region
-        .iter()
-        .any(|&b| p.blocks[b].preds.iter().any(|&pred| !seen[pred] && pred != branch))
-    {
+    if region.iter().any(|&b| {
+        p.blocks[b]
+            .preds
+            .iter()
+            .any(|&pred| !seen[pred] && pred != branch)
+    }) {
         return None;
     }
     Some((region, seen))
@@ -812,18 +832,27 @@ fn walks_with_empty_exec(p: &Program, region: &[usize]) -> bool {
     let mask = |op: &Operand| {
         matches!(
             op,
-            Operand::Scalar { code: 126, dwords: 1 | 2 } | Operand::Scalar { code: 127, dwords: 1 }
+            Operand::Scalar {
+                code: 126,
+                dwords: 1 | 2
+            } | Operand::Scalar {
+                code: 127,
+                dwords: 1
+            }
         )
     };
     for &b in region {
         for inst in &p.blocks[b].insts {
-            let Fields::Sop { dst: Some(Operand::Scalar { code, dwords }), src, .. } = &inst.fields
+            let Fields::Sop {
+                dst: Some(Operand::Scalar { code, dwords }),
+                src,
+                ..
+            } = &inst.fields
             else {
                 continue;
             };
             if inst.name().contains("_saveexec_")
-                || matches!(inst.name(), "s_mov_b32" | "s_mov_b64")
-                    && src.first().is_some_and(mask)
+                || matches!(inst.name(), "s_mov_b32" | "s_mov_b64") && src.first().is_some_and(mask)
             {
                 for i in 0..*dwords {
                     if let Some(value) = inst.write(Reg::S(code + i)) {
@@ -836,7 +865,11 @@ fn walks_with_empty_exec(p: &Program, region: &[usize]) -> bool {
     for &b in region {
         for inst in &p.blocks[b].insts {
             let name = inst.name();
-            if !inst.writes.iter().any(|(reg, _)| matches!(reg, Reg::S(126 | 127))) {
+            if !inst
+                .writes
+                .iter()
+                .any(|(reg, _)| matches!(reg, Reg::S(126 | 127)))
+            {
                 continue;
             }
             if name.starts_with("v_cmpx_")
@@ -844,13 +877,16 @@ fn walks_with_empty_exec(p: &Program, region: &[usize]) -> bool {
             {
                 continue;
             }
-            let Fields::Sop { src, .. } = &inst.fields else { return false };
+            let Fields::Sop { src, .. } = &inst.fields else {
+                return false;
+            };
             let empty = |op: &Operand| {
                 mask(op)
                     || match op {
                         Operand::Const(128) | Operand::Literal(0) => true,
                         Operand::Scalar { code, dwords } => (0..*dwords).all(|i| {
-                            inst.read(Reg::S(code + i)).is_some_and(|v| saved.contains(&v))
+                            inst.read(Reg::S(code + i))
+                                .is_some_and(|v| saved.contains(&v))
                         }),
                         _ => false,
                     }
@@ -931,10 +967,12 @@ fn far_jump_to_end(p: &Program, b: usize) -> Option<usize> {
         return None;
     };
     (ends_program(p, target)
-        && block
-            .insts
-            .iter()
-            .all(|i| matches!(i.name(), "s_getpc_b64" | "s_add_u32" | "s_addc_u32" | "s_setpc_b64")))
+        && block.insts.iter().all(|i| {
+            matches!(
+                i.name(),
+                "s_getpc_b64" | "s_add_u32" | "s_addc_u32" | "s_setpc_b64"
+            )
+        }))
     .then_some(target)
 }
 
@@ -1082,7 +1120,10 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
             })
             .map(|(stay, _)| stay)
             .or_else(|| {
-                let skip = p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execz");
+                let skip = p.blocks[b]
+                    .insts
+                    .last()
+                    .is_some_and(|i| i.name() == "s_cbranch_execz");
                 if !skip {
                     return None;
                 }
@@ -2051,7 +2092,15 @@ mod tests {
         assert!(without_skips(&kept, false).is_none());
         assert!(without_skips(&kept, true).is_none());
         let early = build_words(
-            &[0x7D88_0000, 0xBE8C_246A, 0xBF88_0003, RESTORE, STORE[0], STORE[1], S_ENDPGM],
+            &[
+                0x7D88_0000,
+                0xBE8C_246A,
+                0xBF88_0003,
+                RESTORE,
+                STORE[0],
+                STORE[1],
+                S_ENDPGM,
+            ],
             true,
         );
         assert!(without_early_outs(&early).is_none());

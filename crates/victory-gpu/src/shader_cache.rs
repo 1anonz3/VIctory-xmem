@@ -88,7 +88,22 @@ fn build() -> [u8; 32] {
         bytes.extend_from_slice(&FORMAT.to_le_bytes());
         bytes.extend_from_slice(&limit.to_le_bytes());
         // So are the switches of the ray tracing structures.
-        for name in ["VICTORY_BVH_FENCES", "VICTORY_BVH_BOUNDS"] {
+        for name in [
+            "VICTORY_BVH_FENCES",
+            "VICTORY_BVH_BOUNDS",
+            "VICTORY_PACK16",
+            "VICTORY_ASSUME_DESCRIPTOR_STRIDE",
+            "VICTORY_NAN_GUARD",
+            "VICTORY_D1_LOOSE",
+            "VICTORY_NULL_VIEW",
+            "VICTORY_NULL_GUARD_PROOF",
+            "VICTORY_DEAD_DESCRIPTOR_JOINS",
+            "VICTORY_DEAD_MARKERS",
+            "VICTORY_PARTIAL_IMAGE_STORES",
+            "VICTORY_GATHER_LEVEL_CONST",
+            "VICTORY_FRONT_FACE_FLOAT",
+            "VICTORY_VIEW_IDENTITY",
+        ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
             if let Some(value) = std::env::var_os(name) {
@@ -295,8 +310,13 @@ const STAGES: [HwStage; 8] = [
     HwStage::Cs,
 ];
 
+const VERTEX_TABLE_CODE: u32 = 0xFFFF_0001;
+const VERTEX_OFFSET_CODE: u32 = 0xFFFF_0002;
+
 fn root_code(r: RootType) -> u32 {
     match r {
+        RootType::VertexBufferTable => VERTEX_TABLE_CODE,
+        RootType::VertexOffset => VERTEX_OFFSET_CODE,
         RootType::Constants => 0,
         RootType::Descriptor => 1,
         RootType::Table => 2,
@@ -309,6 +329,8 @@ fn root_code(r: RootType) -> u32 {
 
 fn root_type(code: u32) -> RootType {
     match code {
+        VERTEX_TABLE_CODE => RootType::VertexBufferTable,
+        VERTEX_OFFSET_CODE => RootType::VertexOffset,
         0 => RootType::Constants,
         1 => RootType::Descriptor,
         2 => RootType::Table,

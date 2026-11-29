@@ -187,6 +187,48 @@ pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
     }
 }
 
+pub(crate) struct Keep {
+    pub(crate) idle_ms: u64,
+    pub(crate) back: u64,
+    pub(crate) room: u64,
+}
+
+pub(crate) fn vram_plan(
+    budget: u64,
+    used: u64,
+    kept: u64,
+    coming_back: u64,
+    free: u64,
+    open: bool,
+) -> Keep {
+    let settled = used.saturating_sub(coming_back);
+    let (idle_ms, back) = vram_keep(budget, settled + kept);
+    if back == u64::MAX {
+        return Keep {
+            idle_ms,
+            back: 0,
+            room: u64::MAX,
+        };
+    }
+    if !open {
+        let (idle_ms, room) = vram_keep(budget, used + kept);
+        return Keep {
+            idle_ms,
+            back,
+            room,
+        };
+    }
+    let room = match vram_keep(budget, settled.saturating_sub(free) + kept) {
+        (_, u64::MAX) => 0,
+        (_, room) => room,
+    };
+    Keep {
+        idle_ms,
+        back,
+        room,
+    }
+}
+
 /// A depth texture (the title resource's host copy) and its twin, whose
 /// depth plane was used before its pass.
 pub(crate) type LatePlane = (
@@ -3139,6 +3181,8 @@ fn late_line(frames: f64) {
     #[cfg(feature = "diagnostics")]
     rtstamps::line(frames);
     #[cfg(feature = "diagnostics")]
+    tiles::line();
+    #[cfg(feature = "diagnostics")]
     log_blame(frames);
 }
 
@@ -3155,6 +3199,8 @@ pub(crate) mod rec;
 mod rtbench;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod rtstamps;
+#[cfg(feature = "diagnostics")]
+pub(crate) mod tiles;
 mod send;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
@@ -3427,6 +3473,8 @@ impl Host {
                 &allocator,
                 None,
             )?;
+            #[cfg(feature = "diagnostics")]
+            self.tile(&list);
             #[cfg(feature = "diagnostics")]
             let notes = std::sync::Arc::<Mutex<Vec<Note>>>::default();
             let pipelines = std::sync::Arc::<Mutex<std::collections::BTreeSet<String>>>::default();
@@ -6731,6 +6779,13 @@ fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     if crate::safecopy::on() {
         // SAFETY: the destination is mapped writable memory of `len` bytes;
         // a source page that is not there fails the copy.
+        if len >= 64 && crate::um::touches_card(src as usize, len) {
+            let whole = unsafe { crate::safecopy::read_wc(dst, src, len) };
+            if whole {
+                crate::um::VRAM_READ.fetch_add(len as u64, Ordering::Relaxed);
+            }
+            return whole;
+        }
         return unsafe { crate::safecopy::copy(dst, src, len) };
     }
     let mut done = 0;
@@ -7170,6 +7225,20 @@ impl Meter {
                 );
             }
             {
+                let [blocks, draining, leaving, gone, refilled] = crate::pool::drains();
+                let [emptied, emptied_bytes, aged, aged_bytes, idle_bytes] =
+                    [0, 1, 2, 3, 4].map(|i| crate::resource::LET_GO_FOR[i].load(Ordering::Relaxed));
+                tracing::info!(
+                    "texture blocks: {blocks} alive, {draining} being emptied ({leaving} of them with nothing left but what \
+                         the card still runs), {gone} given back to the card since the start, {refilled} taken into use again for \
+                         want of room elsewhere; host copies let go since the start: {emptied} to empty blocks ({} MB), \
+                         {aged} for room or age ({} MB); {} MB of host copies nothing showed at the last look under pressure",
+                    emptied_bytes >> 20,
+                    aged_bytes >> 20,
+                    idle_bytes >> 20
+                );
+            }
+            {
                 let [lists_made, preludes_made, _, _] =
                     [0, 1, 2, 3].map(|i| LISTS[i].load(Ordering::Relaxed));
                 let [pool_alive, pool_made, pool_gone] =
@@ -7231,6 +7300,22 @@ impl Meter {
                 heap_buffer_ms = crate::two(picked_ms),
                 "frame"
             );
+            let native =
+                [0, 1, 2].map(|i| crate::device::NATIVE_COMPUTE[i].load(Ordering::Relaxed));
+            let graphics =
+                [0, 1, 2].map(|i| crate::device::NATIVE_GRAPHICS[i].load(Ordering::Relaxed));
+            if native.iter().chain(&graphics).any(|&n| n > 0) {
+                tracing::info!(
+                    target: "stats",
+                    compute_made = native[0],
+                    compute_refused = native[1],
+                    compute_without = native[2],
+                    graphics_started = graphics[0],
+                    graphics_refused = graphics[1],
+                    graphics_without = graphics[2],
+                    "native_pipelines"
+                );
+            }
             tracing::info!(
                 "draws without a host pipeline: {making} being made; \
                      texture slots written so far: {placed} placed, {objects} of objects; \

@@ -34,7 +34,7 @@ Settings go after the mode, or in `run.conf`:
 |---------|--------|
 | `CONSOLE=series-s` | Series S profile |
 | `VICTORY_OUTPUT=2560x1440` | Render size |
-| `VICTORY_BVH_BUILDER=1` | Ray tracing |
+| `VICTORY_BVH_BUILDER=0` | No ray tracing |
 | `VICTORY_FSR_4K=performance` | FSR 4 to 4K, after `./setup.sh fsr4` |
 | `MUTE=1` | No sound |
 
@@ -55,8 +55,8 @@ through [avatarmanz](https://github.com/avatarmanz/VIctory-7900XTX),
 [myokex](https://github.com/myokex/victory-amd),
 [triippywhale](https://github.com/triippywhale/VIctory-7900XTX),
 [trustno1-coder](https://github.com/trustno1-coder/VIctory-NVIDIA),
-[PastiiJay](https://github.com/PastiiJay/klbf-lab), Geckomacabre and
-cxy0072019-sketch.
+[PastiiJay](https://github.com/PastiiJay/klbf-lab), Geckomacabre,
+cxy0072019-sketch and [gassy](https://codeberg.org/erry/coasting/src/branch/sex) for being a larper
 
 ## License
 

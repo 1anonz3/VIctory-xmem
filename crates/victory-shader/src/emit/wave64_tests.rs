@@ -368,7 +368,9 @@ fn dispatched(shader: &HostShader, constants: &[u32]) -> Option<u32> {
 /// The first `dwords` dwords of the UAV after `shader` ran with root constants `constants`;
 /// none without a device that takes it.
 fn dispatched_words(shader: &HostShader, constants: &[u32], dwords: u32) -> Option<Vec<u32>> {
-    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let Ok(host) = Host::new(false) else {
         eprintln!("no SM 6.6 hardware device; not run");
         return None;
@@ -979,9 +981,12 @@ fn permuted(body: &[u32], wave64: bool) -> Option<Vec<u32>> {
     let wide = lowered_on(&native, &p, &HashSet::new(), 64).expect("lower for 64-lane waves");
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = wide.dxil.clone();
-        v.validate(&mut copy).expect("DXIL validation failed (64-lane waves)");
+        v.validate(&mut copy)
+            .expect("DXIL validation failed (64-lane waves)");
     }
-    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let Ok(host) = Host::new(false) else {
         eprintln!("no SM 6.6 hardware device; not run");
         return None;
@@ -995,7 +1000,10 @@ fn permuted(body: &[u32], wave64: bool) -> Option<Vec<u32>> {
             &root,
             &pso,
             &Dispatch {
-                roots: vec![(0, Root::Constants(vec![0; shader.user_data_dwords().max(1) as usize]))],
+                roots: vec![(
+                    0,
+                    Root::Constants(vec![0; shader.user_data_dwords().max(1) as usize]),
+                )],
                 views: &[View::RawUav(lanes)],
                 samplers: &[],
                 groups: [1, 1, 1],
@@ -1022,8 +1030,12 @@ fn a_wave64_backward_permute_stays_within_each_32_lane_half() {
         0xDACC_000C,
         0x0300_0201, // ds_bpermute_b32 v3, v1, v2 offset:12
     ];
-    let Some(got) = permuted(&body, true) else { return };
-    let want: Vec<u32> = (0..64).map(|l| 0x4000 + ((l & !31) | ((l + 3) & 31))).collect();
+    let Some(got) = permuted(&body, true) else {
+        return;
+    };
+    let want: Vec<u32> = (0..64)
+        .map(|l| 0x4000 + ((l & !31) | ((l + 3) & 31)))
+        .collect();
     assert_eq!(got, want);
     eprintln!("ran on the hardware device: each half permuted on its own");
 }
@@ -1047,7 +1059,9 @@ fn a_wave64_backward_permute_reads_exec_within_each_half() {
         0x0300_0201, // ds_bpermute_b32 v3, v1, v2
         0xBEFE_0414, // s_mov_b64 exec, s[20:21]
     ];
-    let Some(got) = permuted(&body, true) else { return };
+    let Some(got) = permuted(&body, true) else {
+        return;
+    };
     let want: Vec<u32> = (0..64)
         .map(|l| match l {
             0..32 => 0x5000 + ((l + 8) & 31),
@@ -1073,7 +1087,9 @@ fn a_wave32_backward_permute_drops_the_high_and_sub_dword_address_bits() {
         0xDACC_0000,
         0x0300_0201, // ds_bpermute_b32 v3, v1, v2
     ];
-    let Some(got) = permuted(&body, false) else { return };
+    let Some(got) = permuted(&body, false) else {
+        return;
+    };
     let want: Vec<u32> = (0..32).map(|l| 0x3000 + ((l + 8) & 31)).collect();
     assert_eq!(got, want);
 }
@@ -1398,7 +1414,9 @@ fn a_skip_whose_parked_scalar_an_inner_branch_changes_is_kept() {
 
 #[test]
 fn writelane_ignores_exec_and_masks_lane_index() {
-    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
 
     // 1. Wave32 compute: narrow EXEC to even lanes (guarded, no branch), write to odd
     // (inactive) lane 5 via unmasked index s1 = 37 (37 & 31 == 5), restore EXEC, read back
@@ -1410,7 +1428,7 @@ fn writelane_ignores_exec_and_masks_lane_index() {
         vopc(0xD2, k(0), 3),    // v_cmpx_eq_u32 exec_lo, 0, v3 (even lanes active)
     ];
     w32.extend(vop3(0x361, 6, 0, 1)); // v_writelane_b32 v6, s0, s1
-    w32.push(sop1(0x03, EXEC, 12));   // s_mov_b32 exec_lo, s12
+    w32.push(sop1(0x03, EXEC, 12)); // s_mov_b32 exec_lo, s12
     w32.extend(vop3(0x360, 14, v(6), 1)); // v_readlane_b32 s14, v6, s1
     w32.push(vop1(0x01, 7, 14)); // v_mov_b32 v7, s14
     w32.extend(stores([6, 7, 0, 0]));
@@ -1425,29 +1443,42 @@ fn writelane_ignores_exec_and_masks_lane_index() {
     let want32: Vec<u32> = (0..32u32)
         .flat_map(|t| [if t == 5 { val32 } else { t }, val32, t, t])
         .collect();
-    let Some(got32) = run_lanes(&shader32, [val32, 37, 0, 0], 128) else { return };
+    let Some(got32) = run_lanes(&shader32, [val32, 37, 0, 0], 128) else {
+        return;
+    };
     same_as_console(&got32, &want32);
 
     // 2. Split wave64 exchange on a 32-lane host: v_readlane_b32 and v_writelane_b32 with
     // unmasked indices s0 = 104 (lane 40) and s1 = 69 (lane 5).
     let mut wex = vop3(0x169, 6, v(0), k(3)).to_vec(); // v_mul_lo_u32 v6, v0, 3
-    wex.push(vop2(0x25, 6, k(1), 6));                  // v_add_nc_u32 v6, 1, v6
-    wex.extend(vop3(0x360, 14, v(6), 0));              // v_readlane_b32 s14, v6, s0 (lane 40)
-    wex.extend(vop3(0x360, 15, v(6), 1));              // v_readlane_b32 s15, v6, s1 (lane 5)
-    wex.extend(vop3(0x361, 6, 2, 0));                  // v_writelane_b32 v6, s2, s0 (lane 40)
-    wex.push(vop1(0x01, 7, 14));                       // v_mov_b32 v7, s14
-    wex.push(vop1(0x01, 8, 15));                       // v_mov_b32 v8, s15
+    wex.push(vop2(0x25, 6, k(1), 6)); // v_add_nc_u32 v6, 1, v6
+    wex.extend(vop3(0x360, 14, v(6), 0)); // v_readlane_b32 s14, v6, s0 (lane 40)
+    wex.extend(vop3(0x360, 15, v(6), 1)); // v_readlane_b32 s15, v6, s1 (lane 5)
+    wex.extend(vop3(0x361, 6, 2, 0)); // v_writelane_b32 v6, s2, s0 (lane 40)
+    wex.push(vop1(0x01, 7, 14)); // v_mov_b32 v7, s14
+    wex.push(vop1(0x01, 8, 15)); // v_mov_b32 v8, s15
     wex.extend(stores([6, 7, 8, 0]));
     let native_ex = native(&wex);
     let pex = ir::build(&native_ex.code, native_ex.wave64, native_ex.vgprs).expect("ir::build");
     let shader_ex = lowered(&native_ex, &pex, &HashSet::new()).expect("split wave64");
     let val_ex = 0x1234_5678;
     let want_ex: Vec<u32> = (0..64u32)
-        .flat_map(|t| [if t == 40 { val_ex } else { 3 * t + 1 }, 3 * 40 + 1, 3 * 5 + 1, t])
+        .flat_map(|t| {
+            [
+                if t == 40 { val_ex } else { 3 * t + 1 },
+                3 * 40 + 1,
+                3 * 5 + 1,
+                t,
+            ]
+        })
         .collect();
-    let Some(got_ex) = run_lanes(&shader_ex, [104, 69, val_ex, 0], 256) else { return };
+    let Some(got_ex) = run_lanes(&shader_ex, [104, 69, val_ex, 0], 256) else {
+        return;
+    };
     same_as_console(&got_ex, &want_ex);
-    eprintln!("ran on the hardware device: writelane ignored EXEC and readlane/writelane masked lane indices in wave32 and split wave64");
+    eprintln!(
+        "ran on the hardware device: writelane ignored EXEC and readlane/writelane masked lane indices in wave32 and split wave64"
+    );
 }
 
 /// `v_writelane_b32 vN, sX, K`.
@@ -1662,6 +1693,10 @@ fn partial_dispatch_with_a_cross_half_wave_op_runs_in_32_lane_waves() {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let Ok(host) = Host::new(false) else { return };
+    if !host.runs_wave32() {
+        eprintln!("the device does not support wave32; hardware dispatch skipped");
+        return;
+    }
     let (root, pso) = host
         .compute_pipeline(&shader)
         .expect("the host makes the 32-lane pipeline");
@@ -1725,12 +1760,12 @@ fn partial_dispatch_cross_lane_ops_exclude_unlaunched_lanes() {
         125 << 25,   // s_load_dword s4, s[2:3], 0
         0xBE85_0380, // s_mov_b32 s5, 0
         0x3D << 26 | 0x02 << 18 | 8 << 6 | 2,
-        125 << 25,   // s_load_dwordx4 s[8:11], s[4:5], 0
+        125 << 25, // s_load_dwordx4 s[8:11], s[4:5], 0
         // Force wave64-on-wave32 exchange so partial_active keeps tail threads alive.
         0xBE86_107E, // s_bcnt1_i32_b64 s6, exec
         // v1 = v0 + 100 (distinct non-zero value per lane: 100 + lane)
         0x4A02_00FF,
-        100,         // v_add_nc_u32 v1, 100, v0
+        100, // v_add_nc_u32 v1, 100, v0
         // v2 = 0xAAAA sentinel; s12 = 0xFFFF_FFFF (select lane 15 of row)
         0x7E04_02FF,
         0xAAAA,
@@ -1755,24 +1790,24 @@ fn partial_dispatch_cross_lane_ops_exclude_unlaunched_lanes() {
     // 5. DPP16 quad_perm:[3,3,3,3] bound_ctrl:0 fi:0 -> keep v7 (0xCCCC) if quad lane 3 unlaunched
     words.extend_from_slice(&[
         0x7E0E_02FF,
-        0xCCCC,                                         // v_mov_b32 v7, 0xCCCC
-        0x7E00_0000 | 7 << 17 | 1 << 9 | 0xFA,          // v_mov_b32_dpp v7, v1 ...
-        0xFF00_FF01,                                    // quad_perm:[3,3,3,3] row:0xf bank:0xf bc:0 fi:0
+        0xCCCC,                                // v_mov_b32 v7, 0xCCCC
+        0x7E00_0000 | 7 << 17 | 1 << 9 | 0xFA, // v_mov_b32_dpp v7, v1 ...
+        0xFF00_FF01,                           // quad_perm:[3,3,3,3] row:0xf bank:0xf bc:0 fi:0
     ]);
     // 6. DPP16 quad_perm:[3,3,3,3] bound_ctrl:1 fi:0 -> 0 if quad lane 3 unlaunched
     words.extend_from_slice(&[
         0x7E10_02FF,
-        0xDDDD,                                         // v_mov_b32 v8, 0xDDDD
-        0x7E00_0000 | 8 << 17 | 1 << 9 | 0xFA,          // v_mov_b32_dpp v8, v1 ...
-        0xFF08_FF01,                                    // quad_perm:[3,3,3,3] row:0xf bank:0xf bc:1 fi:0
+        0xDDDD,                                // v_mov_b32 v8, 0xDDDD
+        0x7E00_0000 | 8 << 17 | 1 << 9 | 0xFA, // v_mov_b32_dpp v8, v1 ...
+        0xFF08_FF01,                           // quad_perm:[3,3,3,3] row:0xf bank:0xf bc:1 fi:0
     ]);
     // 7. ds_swizzle_b32 v9, v1 offset:0x80FF (quad_perm:[3,3,3,3] -> 0 if quad lane 3 unlaunched)
     words.extend_from_slice(&[0xD800_0000 | 0x35 << 18 | 0x80FF, 9 << 24 | 1]);
     // 8. DPP8 dpp8:[7,7,7,7,7,7,7,7] fi:0 -> keep v10 (0xEEEE) if 8-lane group lane 7 unlaunched
     words.extend_from_slice(&[
         0x7E14_02FF,
-        0xEEEE,                                         // v_mov_b32 v10, 0xEEEE
-        0x7E00_0000 | 10 << 17 | 1 << 9 | 0xE9,         // v_mov_b32_dpp v10, v1 dpp8:[7..7] fi:0
+        0xEEEE,                                 // v_mov_b32 v10, 0xEEEE
+        0x7E00_0000 | 10 << 17 | 1 << 9 | 0xE9, // v_mov_b32_dpp v10, v1 dpp8:[7..7] fi:0
         0xFFFF_FF01,
     ]);
     // Store 8 dwords per lane (stride 32 bytes: v15 = v0 << 5).
@@ -1809,12 +1844,16 @@ fn partial_dispatch_cross_lane_ops_exclude_unlaunched_lanes() {
             user_data: 16,
             slot: 0,
         }],
-        io: StageIo::Cs(ComputeIo { rsrc2: 2 << 1, threads: [64, 1, 1] }),
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 2 << 1,
+            threads: [64, 1, 1],
+        }),
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
     let p = crate::spill::build(&native).expect("spill::build");
     let st = structure::structure(&p).expect("structure");
-    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let res =
+        resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
     let io = io::raise(&p, &native).expect("io::raise");
     let was = lower::TEST_HOST_WAVE.replace(Some(32));
     let lowered = lower::lower(&lower::Parts {
@@ -1849,9 +1888,12 @@ fn partial_dispatch_cross_lane_ops_exclude_unlaunched_lanes() {
         half_views: lowered.half_views,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        v.validate(&mut shader.dxil.clone()).unwrap_or_else(|e| panic!("DXIL validation: {e}"));
+        v.validate(&mut shader.dxil.clone())
+            .unwrap_or_else(|e| panic!("DXIL validation: {e}"));
     }
-    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let Ok(host) = Host::new(false) else { return };
     let (root, pso) = host.compute_pipeline(&shader).expect("32-lane pipeline");
     for (count, active) in [(10u32, 10usize), (45, 45), (0, 64)] {
@@ -1882,26 +1924,58 @@ fn partial_dispatch_cross_lane_ops_exclude_unlaunched_lanes() {
             ];
             let want = if lane < active {
                 let row15 = (lane & !15) + 15;
-                let w_perm16 = if row15 < active { 100 + row15 as u32 } else { 0xAAAA };
+                let w_perm16 = if row15 < active {
+                    100 + row15 as u32
+                } else {
+                    0xAAAA
+                };
                 let other0 = (lane & !31) | ((lane & 16) ^ 16);
-                let w_permx16 = if other0 < active { 100 + other0 as u32 } else { 0 };
+                let w_permx16 = if other0 < active {
+                    100 + other0 as u32
+                } else {
+                    0
+                };
                 let half15 = (lane & !31) + 15;
-                let w_bperm = if half15 < active { 100 + half15 as u32 } else { 0 };
+                let w_bperm = if half15 < active {
+                    100 + half15 as u32
+                } else {
+                    0
+                };
                 let w_first = if active > 20 { 120 } else { 100 };
                 let quad3 = (lane & !3) + 3;
-                let w_dpp_bc0 = if quad3 < active { 100 + quad3 as u32 } else { 0xCCCC };
-                let w_dpp_bc1 = if quad3 < active { 100 + quad3 as u32 } else { 0 };
-                let w_swizzle = if quad3 < active { 100 + quad3 as u32 } else { 0 };
+                let w_dpp_bc0 = if quad3 < active {
+                    100 + quad3 as u32
+                } else {
+                    0xCCCC
+                };
+                let w_dpp_bc1 = if quad3 < active {
+                    100 + quad3 as u32
+                } else {
+                    0
+                };
+                let w_swizzle = if quad3 < active {
+                    100 + quad3 as u32
+                } else {
+                    0
+                };
                 let oct7 = (lane & !7) + 7;
-                let w_dpp8 = if oct7 < active { 100 + oct7 as u32 } else { 0xEEEE };
-                [w_perm16, w_permx16, w_bperm, w_first, w_dpp_bc0, w_dpp_bc1, w_swizzle, w_dpp8]
+                let w_dpp8 = if oct7 < active {
+                    100 + oct7 as u32
+                } else {
+                    0xEEEE
+                };
+                [
+                    w_perm16, w_permx16, w_bperm, w_first, w_dpp_bc0, w_dpp_bc1, w_swizzle, w_dpp8,
+                ]
             } else {
                 [0; 8]
             };
             assert_eq!(got, want, "count {count}, lane {lane}");
         }
     }
-    eprintln!("ran on the hardware device: partial_active excluded unlaunched lanes in permlane16/x16, ds_bpermute, readfirstlane, DPP16, ds_swizzle, and DPP8");
+    eprintln!(
+        "ran on the hardware device: partial_active excluded unlaunched lanes in permlane16/x16, ds_bpermute, readfirstlane, DPP16, ds_swizzle, and DPP8"
+    );
 }
 
 /// One console wave of 64 threads with 512 bytes of LDS. The threads clear

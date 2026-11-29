@@ -538,8 +538,98 @@ impl Module {
         let V::Inst(i) = phi else { panic!() };
         self.insts[i as usize].op = Op::Phi(incoming);
     }
+    /// The one block `block` branches to, if it branches to one only.
+    pub fn only_successor(&self, block: usize) -> Option<usize> {
+        match self.blocks.get(block)?.term {
+            Some(Term::Br(t)) => Some(t),
+            _ => None,
+        }
+    }
+
     pub fn terminate(&mut self, block: usize, t: Term) {
         self.blocks[block].term = Some(t);
+    }
+
+    /// Gives every loop header one back edge: where several blocks branch
+    /// back to a header (an edge to a block not after them in reverse
+    /// postorder), they branch to a new latch instead, which branches to
+    /// the header; the header's phis take those blocks' values through
+    /// phis of the latch. DXC's loops always have one latch, and
+    /// dxil-spirv (vkd3d-proton, so every Proton run) asserts on a header
+    /// with two back edges, and without asserts recursed without end in
+    /// its dominator search (the compile's thread died in the stack
+    /// overflow; three of the title's compute programs, faces missing).
+    pub fn single_latches(&mut self) {
+        let n = self.blocks.len();
+        if n == 0 {
+            return;
+        }
+        let succs = |m: &Self, b: usize| successors(m.blocks[b].term);
+        // Reverse postorder from the entry, as `write` lays blocks out.
+        let mut seen = vec![false; n];
+        let mut post = Vec::new();
+        let mut stack = vec![(0usize, 0usize)];
+        seen[0] = true;
+        while let Some(top) = stack.last_mut() {
+            let (b, k) = *top;
+            top.1 += 1;
+            match succs(self, b).get(k) {
+                Some(&s) if !seen[s] => {
+                    seen[s] = true;
+                    stack.push((s, 0));
+                }
+                Some(_) => {}
+                None => {
+                    post.push(b);
+                    stack.pop();
+                }
+            }
+        }
+        post.reverse();
+        let mut pos = vec![usize::MAX; n];
+        for (i, &b) in post.iter().enumerate() {
+            pos[b] = i;
+        }
+        // Each header's back-edge sources, in layout order.
+        let mut back: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
+        for &b in &post {
+            for &s in succs(self, b).iter() {
+                if pos[s] <= pos[b] && !back.get(&s).is_some_and(|v| v.contains(&b)) {
+                    back.entry(s).or_default().push(b);
+                }
+            }
+        }
+        for (header, sources) in back {
+            if sources.len() < 2 {
+                continue;
+            }
+            let latch = self.new_block();
+            for &src in &sources {
+                let swap = |t: usize| if t == header { latch } else { t };
+                self.blocks[src].term = match self.blocks[src].term {
+                    Some(Term::Br(t)) => Some(Term::Br(swap(t))),
+                    Some(Term::CondBr(c, t, f)) => Some(Term::CondBr(c, swap(t), swap(f))),
+                    other => other,
+                };
+            }
+            for phi in self.blocks[header].phis.clone() {
+                let ty = self.insts[phi as usize].ty;
+                let Op::Phi(incoming) = self.insts[phi as usize].op.clone() else {
+                    continue;
+                };
+                let (from_back, mut kept): (Vec<_>, Vec<_>) = incoming
+                    .into_iter()
+                    .partition(|&(_, b)| sources.contains(&b));
+                if from_back.is_empty() {
+                    continue;
+                }
+                let joined = self.phi(latch, ty);
+                self.set_phi(joined, from_back);
+                kept.push((joined, latch));
+                self.insts[phi as usize].op = Op::Phi(kept);
+            }
+            self.blocks[latch].term = Some(Term::Br(header));
+        }
     }
 
     pub(crate) fn md_str(&mut self, s: &str) -> Md {
@@ -877,6 +967,19 @@ impl Module {
                 let inst = &self.insts[i as usize];
                 let rel = |v: V| {
                     let a = abs(v);
+                    if a >= inst_id {
+                        // Which instruction, reading what (to find the lowering that
+                        // put a use before its definition).
+                        eprintln!(
+                            "FORWARD-REF in {:?} reads {:?}",
+                            inst.op,
+                            match v {
+                                V::Inst(k) =>
+                                    self.insts.get(k as usize).map(|d| format!("{:?}", d.op)),
+                                _ => None,
+                            }
+                        );
+                    }
                     assert!(a < inst_id, "forward reference outside a phi");
                     u64::from(inst_id - a)
                 };
@@ -1082,6 +1185,243 @@ impl Writer {
     fn finish(mut self) -> Vec<u8> {
         self.align();
         self.words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+}
+
+/// A test's input values: from (the call's name, its arguments after the opcode) to the value.
+#[cfg(test)]
+pub(crate) type EvalInputs = Box<dyn Fn(&str, &[u64]) -> Option<u64>>;
+
+#[cfg(test)]
+thread_local! {
+    /// Test only: what [`Module::eval_stores`] gives the input calls it meets, in this thread
+    /// (each test runs in its own); none, an input call is an error.
+    pub(crate) static EVAL_INPUTS: std::cell::RefCell<Option<EvalInputs>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Test only: a small evaluator, so that unit tests on any host can check the values a lowered
+/// program stores, not only that it lowers. It runs the module from its first block for one
+/// lane that reads no inputs, and knows only the operations a straight-line export lowers to:
+/// integer and float `add`/`sub`/`mul`, the bit operations, casts between integers and
+/// bitcasts, compares, selects, phis, branches, and two `dx.op` calls: `legacyF16ToF32` (IEEE
+/// widening of the low 16 bits: exact, denormals kept, a NaN stays a NaN with its payload) and
+/// `storeOutput.*`, whose (element, column, bits) it returns in order. Anything else is an
+/// error naming it, so a test never passes on an operation the evaluator does not model.
+///
+/// Inputs, where a test gives them ([`EVAL_INPUTS`]): `loadInput.*` and `attributeAtVertex.*`
+/// return what the test's function says for (the call's name, its arguments after the opcode);
+/// `tertiary.f32` (`fmad`) is `a * b + c` rounded once after each operation, which equals the
+/// fused result only where the product is exact, so tests choose such values; `fptoui` of a
+/// float in [0, 2^32) truncates toward zero, and is an error elsewhere (LLVM's poison);
+/// `uitofp` rounds to the nearest float.
+#[cfg(test)]
+impl Module {
+    pub(crate) fn eval_stores(&self) -> Result<Vec<(u32, u8, u32)>, String> {
+        let width = |ty: Ty| match self.types[ty.0 as usize] {
+            TypeDef::Int(n) => Ok(n),
+            TypeDef::Float => Ok(32),
+            ref t => Err(format!("a value of type {t:?}")),
+        };
+        let float = |ty: Ty| matches!(self.types[ty.0 as usize], TypeDef::Float);
+        let mask = |bits: u32, x: u64| {
+            if bits >= 64 {
+                x
+            } else {
+                x & ((1u64 << bits) - 1)
+            }
+        };
+        let value = |vals: &HashMap<u32, u64>, v: V| -> Result<u64, String> {
+            match v {
+                V::Const(i) => {
+                    let (ty, c) = &self.consts[i as usize];
+                    match c {
+                        Const::Int(x) => Ok(mask(width(*ty)?, *x as u64)),
+                        Const::Float(bits) => Ok(u64::from(*bits)),
+                        Const::Undef => Ok(0),
+                        Const::Aggregate(_) => Err("an aggregate constant".into()),
+                    }
+                }
+                V::Inst(i) => vals
+                    .get(&i)
+                    .copied()
+                    .ok_or(format!("instruction {i} read before set")),
+                other => Err(format!("{other:?} as a value")),
+            }
+        };
+        let f = |x: u64| f32::from_bits(x as u32);
+        let (mut vals, mut out) = (HashMap::new(), Vec::new());
+        let (mut b, mut prev) = (0usize, usize::MAX);
+        for _ in 0..100_000 {
+            let block = &self.blocks[b];
+            let mut phis = Vec::new();
+            for &i in &block.phis {
+                let Op::Phi(incoming) = &self.insts[i as usize].op else {
+                    return Err("a phi that is none".into());
+                };
+                let (v, _) = incoming
+                    .iter()
+                    .find(|(_, from)| *from == prev)
+                    .ok_or("a phi without the edge taken")?;
+                phis.push((i, value(&vals, *v)?));
+            }
+            vals.extend(phis);
+            for &i in &block.body {
+                let inst = &self.insts[i as usize];
+                let r = match &inst.op {
+                    Op::Bin(op, a, c) => {
+                        let (x, y) = (value(&vals, *a)?, value(&vals, *c)?);
+                        let w = width(inst.ty)?;
+                        if float(inst.ty) {
+                            let r = match op {
+                                Bin::Add => f(x) + f(y),
+                                Bin::Sub => f(x) - f(y),
+                                Bin::Mul => f(x) * f(y),
+                                op => return Err(format!("float {op:?}")),
+                            };
+                            u64::from(r.to_bits())
+                        } else {
+                            let s = |x: u64| ((x << (64 - w)) as i64) >> (64 - w);
+                            mask(
+                                w,
+                                match op {
+                                    Bin::Add => x.wrapping_add(y),
+                                    Bin::Sub => x.wrapping_sub(y),
+                                    Bin::Mul => x.wrapping_mul(y),
+                                    Bin::And => x & y,
+                                    Bin::Or => x | y,
+                                    Bin::Xor => x ^ y,
+                                    Bin::Shl => x.checked_shl(y as u32).unwrap_or(0),
+                                    Bin::LShr => x.checked_shr(y as u32).unwrap_or(0),
+                                    Bin::AShr => (s(x) >> (y as u32).min(63)) as u64,
+                                    op => return Err(format!("integer {op:?}")),
+                                },
+                            )
+                        }
+                    }
+                    Op::Cast(op, v) => {
+                        let x = value(&vals, *v)?;
+                        let (from, to) = (width(self.type_of(*v))?, width(inst.ty)?);
+                        match op {
+                            Cast::Bitcast | Cast::ZExt => x,
+                            Cast::Trunc => mask(to, x),
+                            Cast::FpToUi if float(self.type_of(*v)) => {
+                                let x = f(x);
+                                if !(0.0..4_294_967_296.0).contains(&x) {
+                                    return Err(format!("fptoui of {x}"));
+                                }
+                                mask(to, x.trunc() as u64)
+                            }
+                            // Rounded to nearest, ties to even, as LLVM's `uitofp`.
+                            Cast::UiToFp if float(inst.ty) => {
+                                u64::from((mask(from, x) as f32).to_bits())
+                            }
+                            Cast::SExt => {
+                                mask(to, (((x << (64 - from)) as i64) >> (64 - from)) as u64)
+                            }
+                            op => return Err(format!("cast {op:?}")),
+                        }
+                    }
+                    Op::Cmp(p, a, c) => {
+                        let (x, y) = (value(&vals, *a)?, value(&vals, *c)?);
+                        let w = width(self.type_of(*a))?;
+                        let s = |x: u64| ((x << (64 - w)) as i64) >> (64 - w);
+                        let r = if *p < 32 {
+                            let (x, y) = (f(x), f(y));
+                            let unordered = x.is_nan() || y.is_nan();
+                            let ordered = |r: bool| !unordered && r;
+                            let either = |r: bool| unordered || r;
+                            match *p {
+                                pred::FALSE => false,
+                                pred::OEQ => ordered(x == y),
+                                pred::OGT => ordered(x > y),
+                                pred::OGE => ordered(x >= y),
+                                pred::OLT => ordered(x < y),
+                                pred::OLE => ordered(x <= y),
+                                pred::ORD => !unordered,
+                                pred::UNO => unordered,
+                                pred::UEQ => either(x == y),
+                                pred::UGT => either(x > y),
+                                pred::UGE => either(x >= y),
+                                pred::ULT => either(x < y),
+                                pred::ULE => either(x <= y),
+                                pred::UNE => either(x != y),
+                                pred::TRUE => true,
+                                p => return Err(format!("float compare {p}")),
+                            }
+                        } else {
+                            match *p {
+                                pred::EQ => x == y,
+                                pred::NE => x != y,
+                                pred::IUGT => x > y,
+                                pred::IUGE => x >= y,
+                                pred::IULT => x < y,
+                                pred::IULE => x <= y,
+                                pred::SGT => s(x) > s(y),
+                                pred::SGE => s(x) >= s(y),
+                                pred::SLT => s(x) < s(y),
+                                pred::SLE => s(x) <= s(y),
+                                p => return Err(format!("integer compare {p}")),
+                            }
+                        };
+                        u64::from(r)
+                    }
+                    Op::Select(c, t, e) => {
+                        let pick = if value(&vals, *c)? & 1 != 0 { t } else { e };
+                        value(&vals, *pick)?
+                    }
+                    Op::Call(func, args) => {
+                        let name = self.funcs[*func as usize].name.as_str();
+                        let arg = |k: usize| -> Result<u64, String> {
+                            value(&vals, *args.get(k).ok_or(format!("{name}: argument {k}"))?)
+                        };
+                        if name == "dx.op.legacyF16ToF32" {
+                            let h = arg(1)? as u32 & 0xFFFF;
+                            let (sign, exp, man) = (h >> 15 << 31, h >> 10 & 0x1F, h & 0x3FF);
+                            let bits = match (exp, man) {
+                                (0, 0) => sign,
+                                // A denormal half is m * 2^-24: exact in f32 (a normal).
+                                (0, m) => sign | (m as f32 * 2f32.powi(-24)).to_bits(),
+                                (31, m) => sign | 0x7F80_0000 | m << 13,
+                                (e, m) => sign | (e + 112) << 23 | m << 13,
+                            };
+                            u64::from(bits)
+                        } else if name.starts_with("dx.op.storeOutput.") {
+                            out.push((arg(1)? as u32, arg(3)? as u8, arg(4)? as u32));
+                            0
+                        } else if name == "dx.op.tertiary.f32" {
+                            let (a, b, c) = (f(arg(1)?), f(arg(2)?), f(arg(3)?));
+                            u64::from((a * b + c).to_bits())
+                        } else if name.starts_with("dx.op.loadInput.")
+                            || name.starts_with("dx.op.attributeAtVertex.")
+                        {
+                            let given = (1..args.len()).map(arg).collect::<Result<Vec<_>, _>>()?;
+                            EVAL_INPUTS
+                                .with(|i| i.borrow().as_ref().and_then(|i| i(name, &given)))
+                                .ok_or(format!("{name}{given:?} without a test input"))?
+                        } else {
+                            return Err(format!("a call to {name}"));
+                        }
+                    }
+                    other => return Err(format!("{other:?}")),
+                };
+                vals.insert(i, r);
+            }
+            prev = b;
+            b = match block.term {
+                Some(Term::Ret) => return Ok(out),
+                Some(Term::Br(n)) => n,
+                Some(Term::CondBr(c, t, e)) => {
+                    if value(&vals, c)? & 1 != 0 {
+                        t
+                    } else {
+                        e
+                    }
+                }
+                None => return Err(format!("block {b} has no terminator")),
+            };
+        }
+        Err("no return within 100,000 blocks".into())
     }
 }
 

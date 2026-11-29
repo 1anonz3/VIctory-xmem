@@ -24,6 +24,9 @@ use crate::host::HostList;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 
+#[cfg(feature = "diagnostics")]
+mod tiled;
+
 /// Shader interface metadata shared by every pipeline variant and draw.
 pub(crate) struct TablePlan {
     groups: Vec<TableGroup>,
@@ -1348,6 +1351,15 @@ impl State {
                     as u32,
             };
         }
+        if kind == victory_shader::emit::USER_VIEW_HEAP_START
+            || kind == victory_shader::emit::USER_SAMPLER_HEAP_START
+        {
+            let which = usize::from(kind == victory_shader::emit::USER_SAMPLER_HEAP_START);
+            return match self.heaps[which] {
+                0 => 0,
+                h => crate::descriptor::heap(h as This).start as u32,
+            };
+        }
         // All of every group, unless the dispatch says otherwise.
         if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
             return 0;
@@ -1528,12 +1540,60 @@ impl State {
         true
     }
 
+    fn bound(&self) -> crate::pipeline::host::Bound {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
+        crate::pipeline::host::Bound {
+            targets: self
+                .target_handles
+                .iter()
+                .map(|&h| crate::descriptor::rtv_record(h).and_then(|r| r.desc()).map_or(DXGI_FORMAT_UNKNOWN, |d| d.Format))
+                .collect(),
+            depth: crate::descriptor::dsv_record(self.depth_handle).and_then(|r| r.depth_desc()).map_or(DXGI_FORMAT_UNKNOWN, |d| d.Format),
+            samples: self
+                .targets
+                .iter()
+                .chain((self.depth != 0).then_some(&self.depth))
+                .find_map(|&t| crate::resource::host_resource(t as This))
+                .map_or(1, |r| unsafe { r.GetDesc() }.SampleDesc.Count),
+            topology: self.topology,
+        }
+    }
+
+    fn probe(&self, how: &str) {
+        if !crate::pipeline::is_probe(self.pipeline as This) {
+            return;
+        }
+        crate::pipeline::probe_note(self.pipeline as This, || {
+            let targets: Vec<i32> = self
+                .target_handles
+                .iter()
+                .map(|&h| crate::descriptor::rtv_record(h).and_then(|r| r.desc()).map_or(-1, |d| d.Format.0))
+                .collect();
+            let depth = crate::descriptor::dsv_record(self.depth_handle).and_then(|r| r.depth_desc()).map_or(-1, |d| d.Format.0);
+            let samples = self
+                .targets
+                .iter()
+                .chain((self.depth != 0).then_some(&self.depth))
+                .find_map(|&t| crate::resource::host_resource(t as This))
+                .map_or(0, |r| unsafe { r.GetDesc() }.SampleDesc.Count);
+            let vertex: Vec<(usize, u32, u32)> =
+                self.vertex.iter().enumerate().filter(|(_, v)| v.address != 0).map(|(i, v)| (i, v.stride, v.size)).collect();
+            format!("{how} targets {targets:?} depth {depth} samples {samples} topology {} vertex {vertex:?}", self.topology)
+        });
+    }
+
     fn prepare_for_once(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
         }
+        if crate::pipeline::is_native_graphics(self.pipeline as This)
+            && !crate::pipeline::native_bind(self.pipeline as This, || self.bound())
+        {
+            return false;
+        }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            self.probe(if indexed { "indexed" } else { "draw" });
             return false;
         };
         if p.compute || p.mesh != mesh {
@@ -4010,6 +4070,8 @@ impl State {
         // SAFETY: an open list with everything set.
         #[cfg(feature = "diagnostics")]
         let _sample = crate::host::rtstamps::sample(|| &list.list, "game: compute");
+        #[cfg(feature = "diagnostics")]
+        self.tiled(list, p, true, false, None);
         unsafe { list.list.Dispatch(x, y, z) };
         #[cfg(feature = "diagnostics")]
         drop(_sample);
@@ -4705,6 +4767,10 @@ impl State {
                     // SAFETY: an open list with everything set.
                     #[cfg(feature = "diagnostics")]
                     let _sample = crate::host::rtstamps::sample(|| &list.list, "game: mesh");
+                    #[cfg(feature = "diagnostics")]
+                    if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
+                        self.tiled(list, p, false, false, None);
+                    }
                     unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
                     #[cfg(feature = "diagnostics")]
                     drop(_sample);
@@ -4922,6 +4988,10 @@ impl State {
             // SAFETY: an open list with everything set.
             #[cfg(feature = "diagnostics")]
             let _sample = crate::host::rtstamps::sample(|| &list.list, "game: draw");
+            #[cfg(feature = "diagnostics")]
+            if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
+                self.tiled(list, p, false, false, None);
+            }
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
@@ -5024,6 +5094,10 @@ impl State {
             // SAFETY: an open list with everything set.
             #[cfg(feature = "diagnostics")]
             let _sample = crate::host::rtstamps::sample(|| &list.list, "game: draw");
+            #[cfg(feature = "diagnostics")]
+            if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
+                self.tiled(list, p, false, true, None);
+            }
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
@@ -5146,11 +5220,17 @@ impl State {
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
+        if crate::pipeline::is_native_graphics(self.pipeline as This)
+            && !crate::pipeline::native_bind(self.pipeline as This, || self.bound())
+        {
+            return false;
+        }
         let made = match kind {
             DISPATCH => crate::pipeline::host_pipeline_for_dispatch(self.pipeline as This),
             _ => crate::pipeline::host_pipeline(self.pipeline as This),
         };
         let Some(p) = made else {
+            self.probe(&format!("indirect {kind}"));
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
@@ -5373,6 +5453,14 @@ impl State {
             } else {
                 "game: draw"
             },
+        );
+        #[cfg(feature = "diagnostics")]
+        self.tiled(
+            list,
+            p,
+            kind == DISPATCH,
+            kind == INDEXED,
+            Some((kind, stride, max, arguments, count)),
         );
         unsafe {
             list.list.ExecuteIndirect(

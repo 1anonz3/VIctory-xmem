@@ -19,14 +19,14 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
 /// Bytes of a block; pieces of more than half of one are not pooled (with
 /// blocks made ahead, [`AHEAD`]: of more than one).
-const BLOCK: u64 = 64 << 20;
+pub(crate) const BLOCK: u64 = 64 << 20;
 /// Blocks with nothing in them that are kept even under high VRAM pressure
 /// (overflow blocks are retired asynchronously via host::retire()).
 const SPARE: usize = 2;
@@ -51,7 +51,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         Vec::new()
     };
     for block in dropped_tex {
-        crate::host::retire(block);
+        let_go(block);
     }
     let dropped_stg = if let Ok(mut pool) = STAGING.try_lock() {
         let staging_limit = limit;
@@ -65,8 +65,9 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
 }
 
 fn spares(memory: Option<[u64; 4]>) -> usize {
+    let kept = crate::resource::targets_room_kept();
     match memory {
-        Some([budget, used, ..]) if u128::from(used) * 100 < u128::from(budget) * 80 => {
+        Some([budget, used, ..]) if u128::from(used + kept) * 100 < u128::from(budget) * 80 => {
             SPARE_WITH_ROOM
         }
         _ => SPARE,
@@ -184,6 +185,16 @@ pub(crate) struct Piece {
     len: u64,
 }
 
+impl Piece {
+    pub(crate) fn block(&self) -> usize {
+        self.block
+    }
+
+    pub(crate) fn bytes(&self) -> u64 {
+        self.len
+    }
+}
+
 struct Block<B> {
     memory: B,
     free: Ranges,
@@ -195,6 +206,9 @@ struct Block<B> {
     /// When that was (ms).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     since: u64,
+    out: u64,
+    leaving: u64,
+    draining: bool,
 }
 
 struct Pool<B> {
@@ -265,16 +279,25 @@ impl<B: Clone> Pool<B> {
             return None;
         }
         dropped.extend(self.rested(now));
-        let mut found = None;
-        for (i, block) in self.blocks.iter_mut().enumerate() {
-            if let Some(block) = block
-                && ripe.is(block)
-                && (grow || block.made <= ripe.finished)
-                && let Some(start) = block.free.take(len, align)
-            {
-                found = Some((i, start));
-                break;
-            }
+        let ready = |block: &Block<B>| ripe.is(block) && (grow || block.made <= ripe.finished);
+        let mut found = self.blocks.iter_mut().enumerate().find_map(|(i, block)| {
+            let block = block.as_mut().filter(|b| !b.draining && ready(b))?;
+            Some((i, block.free.take(len, align)?))
+        });
+        if found.is_none() {
+            let mut draining: Vec<(std::cmp::Reverse<u64>, usize)> = self
+                .blocks
+                .iter()
+                .enumerate()
+                .filter_map(|(i, b)| {
+                    let b = b.as_ref().filter(|b| b.draining && ready(b))?;
+                    Some((std::cmp::Reverse(b.out.saturating_sub(b.leaving)), i))
+                })
+                .collect();
+            draining.sort_unstable();
+            found = draining
+                .into_iter()
+                .find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
         }
         if grow && found.is_none() && ripe.ahead > 0 {
             // The one that has been there the longest.
@@ -322,6 +345,10 @@ impl<B: Clone> Pool<B> {
         let block = self.blocks[i].as_mut()?;
         let again = start < block.used_to;
         block.used_to = block.used_to.max(start + len);
+        block.out += len;
+        if std::mem::take(&mut block.draining) {
+            REFILLED.fetch_add(1, Ordering::Relaxed);
+        }
         Some((
             Piece {
                 block: i,
@@ -361,11 +388,17 @@ impl<B: Clone> Pool<B> {
             used_to: 0,
             made,
             since: crate::host::now_ms(),
+            out: 0,
+            leaving: 0,
+            draining: false,
         });
         i
     }
 
     fn give(&mut self, piece: Piece, now: u64) {
+        if let Some(block) = self.blocks[piece.block].as_mut() {
+            block.out = block.out.saturating_sub(piece.len);
+        }
         self.resting.push_back((now + REST, piece));
     }
 
@@ -396,7 +429,9 @@ impl<B: Clone> Pool<B> {
             self.spare = most;
             let mut spare = 0;
             for block in &mut self.blocks {
-                if block.as_ref().is_some_and(|b| b.free.whole(BLOCK)) {
+                if let Some(b) = block.as_mut().filter(|b| b.free.whole(BLOCK)) {
+                    b.draining = false;
+                    b.leaving = 0;
                     spare += 1;
                     if spare > most
                         && let Some(old) = block.take()
@@ -434,6 +469,73 @@ static HELD: AtomicU64 = AtomicU64::new(0);
 /// by us that new textures take first.
 pub(crate) fn texture_room() -> u64 {
     (lock(&TEXTURES).blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
+}
+
+static GOING: AtomicU64 = AtomicU64::new(0);
+static GONE: AtomicU64 = AtomicU64::new(0);
+static REFILLED: AtomicU64 = AtomicU64::new(0);
+
+struct Going(#[allow(dead_code)] ID3D12Heap);
+
+impl Drop for Going {
+    fn drop(&mut self) {
+        GOING.fetch_sub(BLOCK, Ordering::Relaxed);
+        GONE.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn let_go(block: ID3D12Heap) {
+    GOING.fetch_add(BLOCK, Ordering::Relaxed);
+    crate::host::retire(Going(block));
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Standing {
+    pub(crate) out: u64,
+    pub(crate) leaving: u64,
+    pub(crate) draining: bool,
+}
+
+impl Standing {
+    pub(crate) fn staying(&self) -> u64 {
+        self.out.saturating_sub(self.leaving)
+    }
+}
+
+pub(crate) fn texture_blocks() -> (Vec<Option<Standing>>, u64) {
+    let each = lock(&TEXTURES)
+        .blocks
+        .iter()
+        .map(|block| {
+            block.as_ref().map(|b| Standing {
+                out: b.out,
+                leaving: b.leaving,
+                draining: b.draining,
+            })
+        })
+        .collect();
+    (each, GOING.load(Ordering::Relaxed))
+}
+
+pub(crate) fn drain(only: &[usize]) {
+    let mut pool = lock(&TEXTURES);
+    for (i, block) in pool.blocks.iter_mut().enumerate() {
+        if let Some(b) = block {
+            b.draining = only.contains(&i) || b.draining && b.out == b.leaving;
+        }
+    }
+}
+
+pub(crate) fn drains() -> [u64; 5] {
+    let (each, _) = texture_blocks();
+    let count = |of: fn(&Standing) -> bool| each.iter().flatten().filter(|b| of(b)).count() as u64;
+    [
+        count(|_| true),
+        count(|b| b.draining),
+        count(|b| b.draining && b.out == b.leaving),
+        GONE.load(Ordering::Relaxed),
+        REFILLED.load(Ordering::Relaxed),
+    ]
 }
 
 static STAGED: AtomicU64 = AtomicU64::new(0);
@@ -498,6 +600,7 @@ struct Reclaim {
     methods: &'static [*const (); 3],
     references: AtomicU32,
     piece: Piece,
+    leaving: AtomicBool,
 }
 
 struct Methods([*const (); 3]);
@@ -551,7 +654,14 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
             HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
-            lock(&TEXTURES).give(gone.piece, now());
+            let now = now();
+            let mut pool = lock(&TEXTURES);
+            if gone.leaving.load(Ordering::Relaxed)
+                && let Some(block) = pool.blocks[gone.piece.block].as_mut()
+            {
+                block.leaving = block.leaving.saturating_sub(gone.piece.len);
+            }
+            pool.give(gone.piece, now);
         }
         left
     }
@@ -713,13 +823,45 @@ pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
     unseen.get(&raw).copied().filter(|&begun| begun > finished)
 }
 
+const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
+
+fn with_reclaim<T>(texture: &ID3D12Resource, read: impl FnOnce(&Reclaim) -> T) -> Option<T> {
+    let mut object: *mut c_void = std::ptr::null_mut();
+    let mut size = size_of::<*mut c_void>() as u32;
+    unsafe {
+        texture
+            .GetPrivateData(&KEY, &mut size, Some((&raw mut object).cast()))
+            .ok()?;
+        if object.is_null() {
+            return None;
+        }
+        let read = read(&*object.cast::<Reclaim>());
+        release(object);
+        Some(read)
+    }
+}
+
+pub(crate) fn piece_of(texture: &ID3D12Resource) -> Option<Piece> {
+    with_reclaim(texture, |reclaim| reclaim.piece)
+}
+
+pub(crate) fn leaving(texture: &ID3D12Resource) {
+    with_reclaim(texture, |reclaim| {
+        if !reclaim.leaving.swap(true, Ordering::Relaxed)
+            && let Some(block) = lock(&TEXTURES).blocks[reclaim.piece.block].as_mut()
+        {
+            block.leaving += reclaim.piece.len;
+        }
+    });
+}
+
 /// Makes `texture` give `piece` back when the last reference to it goes.
 fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
-    const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
     let made = Box::into_raw(Box::new(Reclaim {
         methods: &RECLAIM.0,
         references: AtomicU32::new(1),
         piece,
+        leaving: AtomicBool::new(false),
     }));
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the texture takes its own.
@@ -826,7 +968,7 @@ pub(crate) unsafe fn texture_with_growth(
         },
     );
     for old in dropped {
-        crate::host::retire(old);
+        let_go(old);
     }
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let (piece, heap, again) = taken?;

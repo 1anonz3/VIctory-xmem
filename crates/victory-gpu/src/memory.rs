@@ -826,6 +826,8 @@ impl Memory {
                 },
             );
             self.packed_order.push(address);
+            #[cfg(feature = "diagnostics")]
+            crate::host::tiles::packed(address, len);
             for page in page..=last {
                 let new = self.copy_of(page).is_none();
                 if new && !self.place(page) {

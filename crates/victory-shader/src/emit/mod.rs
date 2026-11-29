@@ -89,6 +89,8 @@ mod diff_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
 #[cfg(all(test, windows))]
+mod int64_tests;
+#[cfg(all(test, windows))]
 mod intersect_tests;
 mod lower;
 mod own_bits;
@@ -96,6 +98,8 @@ mod own_bits;
 mod permlane_tests;
 #[cfg(all(test, windows))]
 mod probe_tests;
+#[cfg(all(test, windows))]
+mod raw_load_tests;
 pub mod ray_probe;
 mod rect;
 mod sampler;
@@ -110,8 +114,6 @@ pub mod validator;
 #[cfg(all(test, windows))]
 mod valu_tests;
 #[cfg(all(test, windows))]
-mod int64_tests;
-#[cfg(all(test, windows))]
 mod waterfall_tests;
 mod wave;
 #[cfg(all(test, windows))]
@@ -123,7 +125,9 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
-pub use lower::{host_settings, set_host_max_wave, set_host_rdna, set_thread_max_wave};
+pub use lower::{
+    DEAD_MARK, DEAD_MARKS, host_settings, set_host_max_wave, set_host_rdna, set_thread_max_wave,
+};
 pub use rect::rect_list_gs;
 pub use sampler::StaticSampler;
 pub use shader::{
@@ -131,9 +135,10 @@ pub use shader::{
     RECORD_TWINS, RECORDS_CHUNKS, RECORDS_ENTRIES, RECORDS_REVISION, RECORDS_SHAPES, RECORDS_SPACE,
     ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_BYTES,
     SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_RECORDS,
-    USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_ADDRESSES, VIEW_INTEGER,
-    VIEW_RAW_HALF, VIEW_SIGNED, VIEW_STRIDE_BITS, raw_views, record_places, record_twins, records,
-    set_raw_views, set_record_twins, set_records, set_view_heap_limit, view_heap_limit,
+    USER_ROOT_ADDRESS, USER_SAMPLER_HEAP_START, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    USER_VIEW_HEAP_START, VIEW_ADDRESSES, VIEW_INTEGER, VIEW_RAW_HALF, VIEW_SIGNED,
+    VIEW_STRIDE_BITS, raw_views, record_places, record_twins, records, set_raw_views,
+    set_record_twins, set_records, set_view_heap_limit, view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -152,7 +157,7 @@ pub fn loop_limit() -> u32 {
     static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {
         if cfg!(feature = "diagnostics") {
-            parse_loop_limit(std::env::var("VICTORY_SHADER_LOOP_LIMIT").ok().as_deref())
+            parse_loop_limit(crate::envs::var("VICTORY_SHADER_LOOP_LIMIT").ok().as_deref())
         } else {
             lower::LOOP_LIMIT
         }
@@ -164,7 +169,7 @@ pub fn loop_limit() -> u32 {
 /// translation: the shader cache keys on it.
 pub(crate) fn builder_fences() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_FENCES").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_BVH_FENCES").is_none_or(|v| v != "0"))
 }
 
 /// Whether the structure builder's accesses through its root views stay near
@@ -173,7 +178,7 @@ pub(crate) fn builder_fences() -> bool {
 /// cache keys on it.
 pub(crate) fn builder_bounds() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BOUNDS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_BVH_BOUNDS").is_none_or(|v| v != "0"))
 }
 
 /// The clean-up passes that run over a translated program before it is
@@ -195,7 +200,7 @@ pub(crate) fn builder_bounds() -> bool {
 /// does).
 pub fn shader_opt() -> u32 {
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *PASSES.get_or_init(|| parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref()))
+    *PASSES.get_or_init(|| parse_shader_opt(crate::envs::var("VICTORY_SHADER_OPT").ok().as_deref()))
 }
 
 /// On a host whose shaders run on the console's own kind of hardware (AMD
@@ -215,7 +220,7 @@ pub fn shader_opt() -> u32 {
 pub(crate) fn rdna_float() -> u32 {
     static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *BITS.get_or_init(|| {
-        let value = std::env::var("VICTORY_RDNA_FLOAT").ok();
+        let value = crate::envs::var("VICTORY_RDNA_FLOAT").ok();
         parse_set(value.as_deref(), rdna::ALL, rdna::ALL)
     })
 }
@@ -348,6 +353,118 @@ pub struct UserData {
 /// numbers they compute (`lower::with_mask_ops_on_numbers`), and only such
 /// a program: with that on for every program, 69 compute programs that
 /// already translated came out changed (`CS_RaytracingResolve`, ...).
+/// A container for one stage of a 0x1c8 pipeline (P.4, `docs/royale/p4-1c8-format.md`): the
+/// signatures, then the stage's FSPX program of version 2 ([`crate::native::graphics_stages`]) as
+/// the `ACCC` part that [`translate`] reads, as 0x218's programs are carried.
+///
+/// The console description names no semantics, so they are given here, the same for both stages
+/// (D3D12 links them by name and index): a VS writes `SV_Position` (row 0) and `TEXCOORD<k>`
+/// (row k + 1) for its parameter k; a PS reads `TEXCOORD<k>` (row k + 1) for its input k, which is
+/// that parameter (`SPI_PS_INPUT_CNTL_k`'s OFFSET is k in all of the dump), plus `SV_Position`
+/// and `SV_IsFrontFace` where `SPI_PS_INPUT_ADDR` enables them, and writes `SV_Target<n>` where
+/// `SPI_SHADER_COL_FORMAT` gives target n a format and `SV_Depth` where `SPI_SHADER_Z_FORMAT` does.
+/// Elements are declared four channels wide: a channel neither stage uses is read by none.
+pub fn graphics_container(stage: &crate::native::GraphicsStage) -> Result<Vec<u8>, ShaderError> {
+    use container::SigElement;
+    let regs = crate::native::fspx_graphics_regs(&stage.fspx)
+        .ok_or(ShaderError::Malformed("not an FSPX graphics program"))?;
+    let reg = |i: usize| {
+        regs.get(i)
+            .copied()
+            .ok_or(ShaderError::Malformed("FSPX graphics registers too short"))
+    };
+    let el = |name: &str, index: u32, kind: u8, comp: u8, row: Option<u32>, cols: u8| SigElement {
+        name: name.into(),
+        index,
+        kind,
+        comp,
+        interp: 0,
+        row,
+        col: 0,
+        cols,
+        usage: (1u8 << cols) - 1,
+        half: false,
+    };
+    let (mut inputs, mut outputs) = (Vec::new(), Vec::new());
+    match stage.stage {
+        HwStage::Vs => {
+            let config = reg(3)?;
+            let params = if config & 0x80 != 0 {
+                0
+            } else {
+                ((config >> 1) & 0x1f) + 1
+            };
+            outputs.push(el("SV_Position", 0, 3, 9, Some(0), 4));
+            for k in 0..params {
+                outputs.push(el("TEXCOORD", k, 0, 9, Some(k + 1), 4));
+            }
+            // `pos1`/`pos2`: the clip then cull distances (`PA_CL_VS_OUT_CNTL`), four a row after
+            // the parameters, as the translator reads them (in semantic order).
+            let (clip, cull) = crate::native::clip_distances(reg(4)?, reg(6)?)?;
+            let mut row = params + 1;
+            for (name, kind, n) in [("SV_ClipDistance", 6u8, clip), ("SV_CullDistance", 7, cull)] {
+                for index in 0..n.div_ceil(4) {
+                    outputs.push(el(
+                        name,
+                        index,
+                        kind,
+                        9,
+                        Some(row),
+                        (n - 4 * index).min(4) as u8,
+                    ));
+                    row += 1;
+                }
+            }
+        }
+        HwStage::Ps => {
+            let (addr, col_format, z_format, control) = (reg(3)?, reg(5)?, reg(6)?, reg(7)?);
+            let count = control & 0x3f;
+            // SPI_PS_INPUT_ADDR: POS_X..W_FLOAT (bits 8-11), FRONT_FACE (bit 12).
+            if addr & 0xf00 != 0 {
+                inputs.push(el("SV_Position", 0, 3, 9, Some(0), 4));
+            }
+            for k in 0..count {
+                inputs.push(el("TEXCOORD", k, 0, 9, Some(k + 1), 4));
+            }
+            if addr & 0x1000 != 0 {
+                inputs.push(el("SV_IsFrontFace", 0, 13, 5, Some(count + 1), 1));
+            }
+            for n in 0..8 {
+                // The export's format (`SPI_SHADER_COL_FORMAT`): UINT16 (7) and SINT16 (8) are
+                // integer targets, the target's components u32 / i32; the others f32 (the 32-bit
+                // formats keep the bits as exported, which f32 carries unchanged).
+                let comp = match (col_format >> (4 * n)) & 0xf {
+                    0 => continue,
+                    7 => 5,
+                    8 => 4,
+                    _ => 9,
+                };
+                outputs.push(el("SV_Target", n, 16, comp, Some(n), 4));
+            }
+            if z_format != 0 {
+                outputs.push(el("SV_Depth", 0, 17, 9, None, 1));
+            }
+        }
+        _ => return Err(ShaderError::Malformed("FSPX graphics stage")),
+    }
+    let isg1 = container::signature(&inputs, true);
+    let osg1 = container::signature(&outputs, false);
+    let mut c = crate::dxbc::build(&[
+        (FourCC::ISG1, &isg1),
+        (FourCC::OSG1, &osg1),
+        (FourCC::ACCC, &stage.fspx),
+    ]);
+    // The digest (bytes 4-20): the parts' FNV-1a and its complement, as `device::native_compute`
+    // writes for 0x218's, so that two programs never share one.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in &c[20..] {
+        h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+    }
+    c[4..12].copy_from_slice(&h.to_le_bytes());
+    c[12..20].copy_from_slice(&(!h).to_le_bytes());
+    Ok(c)
+}
+
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
@@ -436,7 +553,7 @@ pub(crate) fn emit(
     // on its own)
     let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE);
     if stuck && native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32 {
-        let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+        let why = crate::envs::var_os("VICTORY_WAVE_WHY").is_some();
         let report = |what: &str, r: &Result<(HostShader, Option<u32>), ShaderError>| {
             if why {
                 match r {
@@ -575,7 +692,7 @@ pub(crate) fn emit(
         Err(ShaderError::Unsupported { what, .. })
             if native.stage == HwStage::Cs && what == lower::LANE_MASK =>
         {
-            let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some());
+            let again = widen(c, native, p, crate::envs::var_os("VICTORY_WAVE_WHY").is_some());
             match again {
                 Ok(_) => again,
                 Err(_) => emit_program(c, native, p, st, io, res),
@@ -971,7 +1088,7 @@ mod tests {
     /// is installed.
     #[cfg(windows)]
     fn dump_dxil(container: &[u8]) -> Option<String> {
-        let dxc = match std::env::var_os("VICTORY_PC_DXC") {
+        let dxc = match crate::envs::var_os("VICTORY_PC_DXC") {
             Some(p) => std::path::PathBuf::from(p),
             None => super::validator::Validator::default_path()?.with_file_name("dxc.exe"),
         };
@@ -1042,6 +1159,7 @@ mod tests {
                     input_addr: 2,
                     db_shader_control: 0,
                     patches: vec![],
+                    formats: None,
                 },
                 code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
             };
@@ -1141,6 +1259,7 @@ mod tests {
                 input_addr: 0,
                 db_shader_control: 0,
                 patches: vec![],
+                formats: None,
             },
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
@@ -1238,6 +1357,7 @@ mod tests {
                 input_addr: 0,
                 db_shader_control: 0,
                 patches: vec![],
+                formats: None,
             },
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
@@ -1351,6 +1471,7 @@ mod tests {
                     input_addr: 0,
                     db_shader_control: 0,
                     patches: vec![],
+                    formats: None,
                 },
                 code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
             };
@@ -1452,6 +1573,7 @@ mod tests {
                 input_addr: 0,
                 db_shader_control: 0,
                 patches: vec![],
+                formats: None,
             },
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
@@ -1571,10 +1693,11 @@ mod tests {
         emit(&c, &native, &p, &st, &io, &res).map(|_| ())
     }
 
-    /// The high dword of a wave64 mask rewritten alone (`s_mov_b32 vcc_hi`
-    /// or `exec_hi`): lanes 32-63 took the mask the low dword was first
-    /// written with (the compare's, EXEC's on entry). Now the store refuses;
-    /// without the write it translates.
+    /// The high dword of a wave64 mask rewritten alone (`s_mov_b32 vcc_hi, 0`
+    /// or `s_mov_b32 exec_hi, 0`): lanes 32-63 are cleared rather than inheriting
+    /// the low dword's compare/EXEC bit. With wave64 split-half tracking, compute
+    /// shaders translate this exactly with `WaveSize(64)` and `Atom::Constant(0xFFFF_FFFF)`
+    /// (`lane < 32`); rewriting the high dword with an unlowerable scalar still refuses.
     #[test]
     fn a_mask_whose_high_dword_is_rewritten_is_refused() {
         // v_cmp_eq_u32 vcc, 0, v0; v_mov_b32 v2, 11; v_cndmask_b32 v1, 0, v2, vcc
@@ -1586,14 +1709,21 @@ mod tests {
         for body in [&select[..], &carry, &mov] {
             stores_v1(body).unwrap();
         }
-        // s_mov_b32 vcc_hi, 0 after the compare.
+        // s_mov_b32 vcc_hi, 0 / s_mov_b32 exec_hi, 0: now tracked exactly as
+        // `low_half & Atom::Constant(0x0000_0000_FFFF_FFFF)` (never bare `Atom::Lane`),
+        // translating cleanly with console lanes.
         let select_hi = [0x7D84_0080, 0xBEEB_0380, 0x7E04_028B, 0x0202_0480];
         let carry_hi = [0x7D84_0080, 0xBEEB_0380, 0x7E04_028B, 0x5002_0480];
-        // s_mov_b32 exec_hi, 0; v_mov_b32 v1, 7, then the same after
-        // s_mov_b64 s[2:3], exec.
         let exec_hi = [0xBEFF_0380, 0x7E02_0287];
         let exec_hi_saved = [0xBE82_047E, 0xBEFF_0380, 0x7E02_0287];
         for body in [&select_hi[..], &carry_hi, &exec_hi, &exec_hi_saved] {
+            stores_v1(body).unwrap();
+        }
+        // Rewriting vcc_hi / exec_hi with an untracked uninitialized SGPR (s20)
+        // still cannot inherit the compare's high half and must refuse.
+        let select_hi_bad = [0x7D84_0080, 0xBEEB_0314, 0x7E04_028B, 0x0202_0480];
+        let exec_hi_bad = [0xBEFF_0314, 0x7E02_0287];
+        for body in [&select_hi_bad[..], &exec_hi_bad] {
             assert!(stores_v1(body).is_err(), "{body:x?}");
         }
     }
@@ -1743,6 +1873,7 @@ mod tests {
                 input_addr,
                 db_shader_control: 0,
                 patches: vec![],
+                formats: None,
             },
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         }
@@ -2098,6 +2229,7 @@ mod tests {
                     input_addr,
                     db_shader_control: 0,
                     patches: vec![],
+                    formats: None,
                 },
                 code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
             };
@@ -2169,6 +2301,7 @@ mod tests {
                 input_addr: 0,
                 db_shader_control: 0,
                 patches: vec![],
+                formats: None,
             },
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
@@ -2541,7 +2674,11 @@ mod tests {
                 )
                 .unwrap();
             let got: Vec<f32> = out[0][..15].iter().copied().map(f32::from_bits).collect();
-            assert!((got[0] - (7.0f32 / 3.0)).abs() < 1e-6, "warp={warp} got {:?}", got);
+            assert!(
+                (got[0] - (7.0f32 / 3.0)).abs() < 1e-6,
+                "warp={warp} got {:?}",
+                got
+            );
             assert_eq!(out[0][1], (-1.0f32 / 1e-40).to_bits(), "warp={warp}");
             assert!(
                 (got[2] - 1e-35).abs() <= 1e-40,
@@ -2569,8 +2706,16 @@ mod tests {
             assert_eq!(out[0][10], 0.0f32.to_bits(), "warp={warp} 1/+Inf");
             assert_eq!(out[0][11], (-0.0f32).to_bits(), "warp={warp} -1/+Inf");
             assert_eq!(out[0][12], 0xFFC0_0000, "warp={warp} +Inf/+Inf");
-            assert_eq!(out[0][13], f32::INFINITY.to_bits(), "warp={warp} 1e38/1e-38");
-            assert_eq!(out[0][14], f32::NEG_INFINITY.to_bits(), "warp={warp} -1e38/1e-38");
+            assert_eq!(
+                out[0][13],
+                f32::INFINITY.to_bits(),
+                "warp={warp} 1e38/1e-38"
+            );
+            assert_eq!(
+                out[0][14],
+                f32::NEG_INFINITY.to_bits(),
+                "warp={warp} -1e38/1e-38"
+            );
         }
     }
 }
@@ -2724,6 +2869,7 @@ mod barycentric_tests {
                 input_addr,
                 db_shader_control: 0,
                 patches: vec![],
+                formats: None,
             },
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };

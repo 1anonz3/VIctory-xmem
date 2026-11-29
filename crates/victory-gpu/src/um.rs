@@ -176,6 +176,8 @@ type Map = unsafe extern "system" fn(usize, u64, u64, u64, u32, *mut *mut c_void
 type Map2 = unsafe extern "system" fn(usize, *const MapInfo, *mut *mut c_void) -> i32;
 type Unmap2 = unsafe extern "system" fn(usize, *const UnmapInfo) -> i32;
 
+pub(crate) static VRAM_READ: AtomicU64 = AtomicU64::new(0);
+
 static VRAM_LOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
 static VRAM_HIGH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -220,7 +222,7 @@ struct Um {
     map2: Map2,
     unmap2: Unmap2,
     ram: u32,
-    vram: Option<u32>,
+    vram: Option<(u32, u64)>,
     anchor: u64,
     state: Mutex<State>,
 }
@@ -231,7 +233,8 @@ unsafe impl Sync for Um {}
 static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 static LIVE_VRAM: AtomicU64 = AtomicU64::new(0);
 
-const VRAM_CAP_BYTES: u64 = 1 << 30;
+const CARD_KEPT_FOR_HOST: u64 = 12 << 30;
+const CARD_FOR_TITLE_AT_LEAST: u64 = 1 << 30;
 
 const PAGES: usize = 1 << 21;
 static COVER: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
@@ -475,7 +478,7 @@ fn symbol<T: Copy>(library: *mut c_void, name: &std::ffi::CStr) -> Option<T> {
     Some(unsafe { std::mem::transmute_copy(&at) })
 }
 
-fn card_memory(memory: &MemoryProperties) -> Option<u32> {
+fn card_memory(memory: &MemoryProperties) -> Option<(u32, u64)> {
     let kinds = &memory.kinds[..memory.types as usize];
     let kind = kinds
         .iter()
@@ -488,7 +491,12 @@ fn card_memory(memory: &MemoryProperties) -> Option<u32> {
         );
         return None;
     }
-    Some(kind as u32)
+    Some((
+        kind as u32,
+        reached
+            .saturating_sub(CARD_KEPT_FOR_HOST)
+            .max(CARD_FOR_TITLE_AT_LEAST),
+    ))
 }
 
 fn load() -> Option<Um> {
@@ -639,7 +647,8 @@ fn load() -> Option<Um> {
     }
     tracing::info!(
         ram,
-        ?vram,
+        vram = ?vram.map(|(kind, _)| kind),
+        card_mb_for_title = vram.map_or(0, |(_, room)| room >> 20),
         "unified memory: title graphics memory is the card driver's own, shown to the title where it asks"
     );
     Some(um)
@@ -656,15 +665,22 @@ impl Um {
     }
 
     fn memory(&self, bytes: u64, combined: bool) -> Option<(u64, usize, bool)> {
-        let cap = VRAM_CAP_BYTES;
-        let fits_vram = cap == 0 || LIVE_VRAM.load(Ordering::Relaxed).saturating_add(bytes) <= cap;
-        if combined
-            && fits_vram
-            && let Some(kind) = self.vram
-            && let Some((memory, window)) = self.memory_of(bytes, kind)
-        {
-            LIVE_VRAM.fetch_add(bytes, Ordering::Relaxed);
-            return Some((memory, window, true));
+        if combined && let Some((kind, room)) = self.vram {
+            if LIVE_VRAM.load(Ordering::Relaxed).saturating_add(bytes) > room {
+                static LEFT: AtomicU64 = AtomicU64::new(0);
+                let times = LEFT.fetch_add(1, Ordering::Relaxed) + 1;
+                if times.is_power_of_two() {
+                    tracing::info!(
+                        mb = bytes >> 20,
+                        card_mb_for_title = room >> 20,
+                        times,
+                        "unified memory: write-combined title memory left in RAM, the card's room for title memory is taken"
+                    );
+                }
+            } else if let Some((memory, window)) = self.memory_of(bytes, kind) {
+                LIVE_VRAM.fetch_add(bytes, Ordering::Relaxed);
+                return Some((memory, window, true));
+            }
         }
         self.memory_of(bytes, self.ram)
             .map(|(memory, window)| (memory, window, false))
@@ -1060,6 +1076,83 @@ pub(crate) fn card_pages(at: usize, len: usize) -> usize {
     marked(&CARD, at, len).filter(|&card| card).count()
 }
 
+#[cfg(feature = "diagnostics")]
+pub(crate) fn card_bytes(at: usize, len: usize) -> usize {
+    let a = at.max(SPACE.0).max(VRAM_LOW.load(Ordering::Relaxed));
+    let b = at
+        .saturating_add(len)
+        .min(SPACE.1)
+        .min(VRAM_HIGH.load(Ordering::Relaxed));
+    if a >= b {
+        return 0;
+    }
+    let pages: usize = pte_words(a, b)
+        .map(|(i, mask)| (VRAM_PTES[i].load(Ordering::Acquire) & mask).count_ones() as usize)
+        .sum();
+    (pages * PTE).min(len)
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn mirrored_at(at: u64, len: u64) -> bool {
+    if !covers(at, len) {
+        return false;
+    }
+    let chunk = (at as usize - SPACE.0) / STRIDE;
+    let base = (SPACE.0 + chunk * STRIDE) as u64;
+    at - base + len <= CHUNK as u64
+        && MIRROR_GPU
+            .get(chunk)
+            .is_some_and(|gpu| gpu.load(Ordering::Acquire) != 0)
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) struct Home {
+    pub(crate) pool: u32,
+    pub(crate) vram: bool,
+    pub(crate) span: (usize, usize),
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn home(at: usize) -> Option<Home> {
+    let state = get()?.state();
+    let (&base, &(len, pool)) = state.views.range(..=at).next_back()?;
+    if at >= base + len {
+        return None;
+    }
+    let vram = state.pools.get(pool as usize)?.as_ref()?.vram;
+    let span = state
+        .spans
+        .range(..=at)
+        .next_back()
+        .filter(|&(&base, &len)| at < base + len)
+        .map_or((0, 0), |(&base, &len)| (base, len));
+    Some(Home { pool, vram, span })
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn pools() -> Vec<(usize, u64, bool, bool, u64, u64)> {
+    let Some(um) = get() else {
+        return Vec::new();
+    };
+    let state = um.state();
+    let mut shown = vec![(0u64, 0u64); state.pools.len()];
+    for &(len, pool) in state.views.values() {
+        if let Some(s) = shown.get_mut(pool as usize) {
+            s.0 += 1;
+            s.1 += len as u64;
+        }
+    }
+    state
+        .pools
+        .iter()
+        .enumerate()
+        .filter_map(|(id, pool)| {
+            let pool = pool.as_ref()?;
+            Some((id, pool.bytes, pool.vram, pool.dead, shown[id].0, shown[id].1))
+        })
+        .collect()
+}
+
 pub(crate) fn dedicated_vram(at: usize, len: usize) -> bool {
     let Some(end) = at.checked_add(len) else {
         return false;
@@ -1335,7 +1428,7 @@ pub(crate) fn line() -> Option<String> {
         tracing::info!("{line}");
     }
     Some(format!(
-        "unified memory: {} MB in RAM, {} MB in VRAM in {pools} pools shown at {views} places; {} maps, {} unmaps; on the card {} ({} refused); {} title buffers and windows in place, {} of 64 KiB or more left to copies; texture versions: {} MiB skipped, {} MiB read, {partial} partial updates, {misses} audit misses",
+        "unified memory: {} MB in RAM, {} MB in VRAM in {pools} pools shown at {views} places; {} maps, {} unmaps; on the card {} ({} refused); {} title buffers and windows in place, {} of 64 KiB or more left to copies; {} MiB streamed from VRAM; texture versions: {} MiB skipped, {} MiB read, {partial} partial updates, {misses} audit misses",
         s[0] >> 20,
         s[1] >> 20,
         s[2],
@@ -1344,6 +1437,7 @@ pub(crate) fn line() -> Option<String> {
         s[5],
         s[6],
         s[7],
+        VRAM_READ.load(Ordering::Relaxed) >> 20,
         skipped >> 20,
         read >> 20
     ))

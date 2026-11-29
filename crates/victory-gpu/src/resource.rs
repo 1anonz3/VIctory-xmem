@@ -1169,6 +1169,8 @@ pub(crate) struct HostTexture {
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
     flags: u32,
+    piece: Option<crate::pool::Piece>,
+    leaving_alone: std::sync::atomic::AtomicBool,
 }
 
 /// What a host copy was filled with last.
@@ -2123,6 +2125,150 @@ pub(crate) fn card_accounting(
 static REFAULT: [std::sync::atomic::AtomicU64; 4] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+#[cfg(windows)]
+static LEAVING_ALONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
+pub(crate) static LET_GO_FOR: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+#[cfg(windows)]
+const IDLE_FRAMES: u64 = 4;
+
+#[cfg(windows)]
+static QUIET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
+fn quiet(may: bool) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    may && QUIET
+        .fetch_update(Relaxed, Relaxed, |left| left.checked_sub(1))
+        .is_ok()
+}
+
+#[cfg(windows)]
+struct Idle {
+    order: u64,
+    at: usize,
+    bytes: u64,
+    piece: Option<crate::pool::Piece>,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Fate {
+    Kept,
+    WaitedOut,
+    Emptied,
+}
+
+#[cfg(windows)]
+fn block_fates(
+    blocks: &[Option<crate::pool::Standing>],
+    idle_in: &[u64],
+    wanted_back: u64,
+) -> (Vec<Fate>, u64) {
+    let staying = |block: usize| blocks[block].map_or(0, |b| b.staying());
+    let mut fate = vec![Fate::Kept; blocks.len()];
+    let mut whole: Vec<(u64, usize)> = (0..blocks.len())
+        .filter(|&block| staying(block) > 0 && idle_in[block] == staying(block))
+        .map(|block| (staying(block), block))
+        .collect();
+    whole.sort_unstable();
+    let mut back = 0u64;
+    for (_, block) in whole {
+        if back >= wanted_back {
+            break;
+        }
+        back += crate::pool::BLOCK;
+        fate[block] = Fate::Emptied;
+    }
+    let waited = wanted_back
+        .saturating_sub(back)
+        .div_ceil(crate::pool::BLOCK) as usize;
+    let mut pinned: Vec<(bool, u64, usize)> = (0..blocks.len())
+        .filter(|&block| fate[block] == Fate::Kept)
+        .filter_map(|block| {
+            let pinned = staying(block).checked_sub(idle_in[block])?;
+            (pinned > 0).then_some((!blocks[block]?.draining, pinned, block))
+        })
+        .collect();
+    pinned.sort_unstable();
+    for (_, _, block) in pinned.into_iter().take(waited) {
+        fate[block] = Fate::WaitedOut;
+    }
+    (fate, back)
+}
+
+#[cfg(windows)]
+fn sole_idle(r: &Resource, made: &Option<Made>, idle_ms: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    made.as_ref().is_some_and(|(host, _)| {
+        crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
+            && std::sync::Arc::strong_count(host) == 1
+            && crate::host::references(&host.texture) == 1
+    })
+}
+
+#[cfg(windows)]
+fn take_idle(
+    at: usize,
+    idle_ms: u64,
+    age: u64,
+    grace: &mut u64,
+) -> Option<std::sync::Arc<HostTexture>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    // SAFETY: a texture leaves the table before it is freed, under the
+    // lock the caller holds (`Drop for Resource`).
+    let r = unsafe { &*(at as *const Resource) };
+    // (Without its lock first: most were used lately or have none.)
+    let used = r.host.used.load(Relaxed);
+    if used == 0
+        || !fills(&r.desc)
+        || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES)
+        || crate::texture::host_wrote(at)
+    {
+        return None;
+    }
+    let (host, _) = {
+        let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        if !sole_idle(r, &made, idle_ms) {
+            return None;
+        }
+        let cost = made.as_ref()?.0.bytes;
+        if *grace != 0 && r.host.protect_to.load(Relaxed) > age && cost > 0 && cost <= *grace {
+            *grace -= cost;
+            return None;
+        }
+        // Under the lock: the next use must not find the staging
+        // state of the texture let go (it says "uploaded").
+        crate::texture::unstage(at as This);
+        r.host.wanted.store(u32::MAX, Relaxed);
+        // Publish the ghost while still holding made. A concurrent
+        // rebuild must not race with the eviction bookkeeping.
+        let before = KINDS[3].load(Relaxed);
+        r.host.evicted_at.store(before.saturating_add(1), Relaxed);
+        if r.host.protect_to.swap(0, Relaxed) > age {
+            REFAULT[2].fetch_add(1, Relaxed);
+            REFAULT[3].fetch_add(cost, Relaxed);
+        }
+        // No resident copy remains to visit or sort on the next
+        // sweep. hosted() sets this again on reconstruction.
+        r.host.used.store(0, Relaxed);
+        sweep_members().remove(&at);
+        r.host.gone.store(true, Relaxed);
+        made.take()?
+    };
+    KINDS[2].fetch_add(1, Relaxed);
+    KINDS[3].fetch_add(host.bytes, Relaxed);
+    if host.piece.is_some() {
+        crate::pool::leaving(&host.texture);
+    } else if !host.leaving_alone.swap(true, Relaxed) {
+        LEAVING_ALONE.fetch_add(host.bytes, Relaxed);
+    }
+    Some(host)
+}
+
 /// Lets go of the host copies of textures the title fills that nothing
 /// names any more: placed textures were never released (one host texture
 /// per address and description ever viewed: 18,639 of them, 2.5 GB, after
@@ -2147,7 +2293,6 @@ static REFAULT: [std::sync::atomic::AtomicU64; 4] =
 #[cfg(windows)]
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
-    const IDLE_FRAMES: u64 = 4;
     let measured = crate::texture::action_memory::room_on().then(crate::clock::Instant::now);
     // Copies replaced by ones with more levels, as any let go.
     {
@@ -2162,142 +2307,164 @@ pub(crate) fn let_go_idle() {
         }
     }
     let memory = crate::host::host().and_then(|h| h.video_memory());
-    let (idle_ms, most) = match memory {
+    let (blocks, going) = crate::pool::texture_blocks();
+    let open = room(memory);
+    let keep = match memory {
         Some([budget, used, ..]) => {
-            // Use real DXGI committed VRAM (not subtracting fragmented free
-            // holes inside 64 MiB heaps) so eviction runs before RADV spills
-            // VRAM to shared GTT RAM and always re-opens the admission line.
-            let effective = used + targets_room_kept();
-            crate::host::vram_keep(budget, effective)
+            let coming_back = going
+                + LEAVING_ALONE.load(Relaxed)
+                + blocks
+                    .iter()
+                    .flatten()
+                    .filter(|b| b.draining && b.staying() == 0)
+                    .count() as u64
+                    * crate::pool::BLOCK;
+            let free = blocks
+                .iter()
+                .flatten()
+                .filter(|b| !b.draining)
+                .map(|b| crate::pool::BLOCK.saturating_sub(b.staying()))
+                .sum();
+            crate::host::vram_plan(budget, used, targets_room_kept(), coming_back, free, open)
         }
-        None => crate::host::vram_keep(0, 0),
+        None => {
+            let (idle_ms, room) = crate::host::vram_keep(0, 0);
+            crate::host::Keep {
+                idle_ms,
+                back: 0,
+                room,
+            }
+        }
     };
+    let idle_ms = keep.idle_ms;
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
-    let all = textures();
-    // With a limit, the longest idle first.
-    let mut by_age: Vec<(u64, usize)> = Vec::new();
-    let age = KINDS[3].load(Relaxed);
-    // Reserve-driven trimming may start while admissions are still open.
-    // Give quickly reused contents one further turn only with real and
-    // policy headroom. At a closed admission line all unpinned entries
-    // remain candidates in cold -> refault order. Never pin a new byte.
-    let mut grace = if most != u64::MAX
-        && room(memory)
-        && memory.is_some_and(|[budget, used, ..]| used < budget / 100 * 90)
-    {
-        KINDS[1].load(Relaxed) / 4
-    } else {
-        0
-    };
-    if most != u64::MAX {
-        let members = sweep_members();
-        for &at in members.iter() {
-            // SAFETY: as below.
-            let r = unsafe { &*(at as *const Resource) };
-            let used = r.host.used.load(Relaxed);
-            if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
-                let second = r.host.protect_to.load(Relaxed) > age;
-                // Hottest tier last. Hard limit, pins and age check stay the
-                // same, even if every eligible entry has refaulted recently.
-                by_age.push(((u64::from(second) << 32) | (used & 0xffff_ffff), at));
-            }
-        }
-        drop(members);
-        by_age.sort_unstable();
-    }
-    // Without one, while textures are kept for minutes, a part of them at
-    // each look, the next one at the next: a play has over 100,000.
-    const PART: usize = 8192;
-    static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let part = if most != u64::MAX {
-        0
-    } else if idle_ms < 60_000 {
-        usize::MAX
-    } else {
-        PART
-    };
-    let from = if part == PART { FROM.load(Relaxed) } else { 0 };
+    let mut emptied = 0u64;
+    let mut waiting = 0u64;
     let mut looked = 0;
+    let mut sorted = 0;
+    let age = KINDS[3].load(Relaxed);
     let began = crate::clock::Instant::now();
-    for at in all
-        .range(from..)
-        .take(part)
-        .copied()
-        .chain(by_age.iter().map(|&(_, at)| at))
-    {
-        if bytes >= most {
-            break;
-        }
-        looked += 1;
-        if part == PART {
-            FROM.store(if looked == PART { at + 1 } else { 0 }, Relaxed);
-        }
-        // SAFETY: a texture leaves the table before it is freed, under the
-        // lock held here (`Drop for Resource`).
-        let r = unsafe { &*(at as *const Resource) };
-        // (Without its lock first: most were used lately or have none.)
-        let used = r.host.used.load(Relaxed);
-        if used == 0
-            || !fills(&r.desc)
-            || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES)
-            || crate::texture::host_wrote(at)
-        {
-            continue;
-        }
-        let gone = {
-            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-            let idle = made.as_ref().is_some_and(|(host, _)| {
-                crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
-                    && std::sync::Arc::strong_count(host) == 1
-                    && crate::host::references(&host.texture) == 1
-            });
-            let keep = idle
-                && grace != 0
-                && r.host.protect_to.load(Relaxed) > age
-                && made
-                    .as_ref()
-                    .is_some_and(|(h, _)| h.bytes > 0 && h.bytes <= grace);
-            if keep {
-                grace -= made.as_ref().unwrap().0.bytes;
-                None
-            } else if idle {
-                // Under the lock: the next use must not find the staging
-                // state of the texture let go (it says "uploaded").
-                crate::texture::unstage(at as This);
-                r.host.wanted.store(u32::MAX, Relaxed);
-                {
-                    // Publish the ghost while still holding made. A concurrent
-                    // rebuild must not race with the eviction bookkeeping.
-                    let cost = made.as_ref().unwrap().0.bytes;
-                    let before = KINDS[3].load(Relaxed);
-                    r.host.evicted_at.store(before.saturating_add(1), Relaxed);
-                    if r.host.protect_to.swap(0, Relaxed) > age {
-                        REFAULT[2].fetch_add(1, Relaxed);
-                        REFAULT[3].fetch_add(cost, Relaxed);
-                    }
-                    // No resident copy remains to visit or sort on the next
-                    // sweep. hosted() sets this again on reconstruction.
-                    r.host.used.store(0, Relaxed);
-                }
-                sweep_members().remove(&at);
-                r.host.gone.store(true, Relaxed);
-                made.take()
-            } else {
-                None
+    let all = textures();
+    let mut gone = |host: std::sync::Arc<HostTexture>, at: usize, why: usize| {
+        LET_GO_FOR[why].fetch_add(1, Relaxed);
+        LET_GO_FOR[why + 1].fetch_add(host.bytes, Relaxed);
+        went += 1;
+        bytes += host.bytes;
+        first.get_or_insert(at);
+        let cost = host.bytes;
+        crate::host::retire(host);
+        cost
+    };
+    if keep.room == u64::MAX {
+        crate::pool::drain(&[]);
+        // While textures are kept for minutes, a part of them at each look,
+        // the next one at the next: a play has over 100,000.
+        const PART: usize = 8192;
+        static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let part = if idle_ms < 60_000 { usize::MAX } else { PART };
+        let from = if part == PART { FROM.load(Relaxed) } else { 0 };
+        for at in all.range(from..).take(part).copied() {
+            looked += 1;
+            if part == PART {
+                FROM.store(if looked == PART { at + 1 } else { 0 }, Relaxed);
             }
+            if let Some(host) = take_idle(at, idle_ms, age, &mut 0) {
+                gone(host, at, 2);
+            }
+        }
+    } else if !quiet(open && keep.room == 0) {
+        let found: Vec<usize> = {
+            let members = sweep_members();
+            members
+                .iter()
+                .copied()
+                .filter(|&at| {
+                    // SAFETY: as in `take_idle`.
+                    let r = unsafe { &*(at as *const Resource) };
+                    let used = r.host.used.load(Relaxed);
+                    used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES)
+                })
+                .collect()
         };
-        if let Some((host, _)) = gone {
-            KINDS[2].fetch_add(1, Relaxed);
-            KINDS[3].fetch_add(host.bytes, Relaxed);
-            went += 1;
-            bytes += host.bytes;
-            if first.is_none() {
-                first = Some(at);
+        let mut idle: Vec<Idle> = found
+            .into_iter()
+            .filter_map(|at| {
+                let r = unsafe { &*(at as *const Resource) };
+                if crate::texture::host_wrote(at) {
+                    return None;
+                }
+                let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+                if !sole_idle(r, &made, idle_ms) {
+                    return None;
+                }
+                let host = &made.as_ref()?.0;
+                let second = r.host.protect_to.load(Relaxed) > age;
+                let used = r.host.used.load(Relaxed);
+                Some(Idle {
+                    order: (u64::from(second) << 32) | (used & 0xffff_ffff),
+                    at,
+                    bytes: host.bytes,
+                    piece: host.piece,
+                })
+            })
+            .collect();
+        idle.sort_unstable_by_key(|i| i.order);
+        looked = idle.len();
+        sorted = idle.len();
+        waiting = idle.iter().map(|i| i.bytes).sum();
+        LET_GO_FOR[4].store(waiting, Relaxed);
+        let mut idle_in = vec![0u64; blocks.len()];
+        for piece in idle.iter().filter_map(|i| i.piece) {
+            if let Some(sum) = idle_in.get_mut(piece.block()) {
+                *sum += piece.bytes();
             }
-            crate::host::retire(host);
         }
+        let (fate, mut back) = block_fates(&blocks, &idle_in, keep.back);
+        emptied = fate.iter().filter(|&&f| f == Fate::Emptied).count() as u64;
+        let draining: Vec<usize> = (0..blocks.len())
+            .filter(|&block| fate[block] != Fate::Kept)
+            .collect();
+        crate::pool::drain(&draining);
+        let fate_of = |i: &Idle| {
+            i.piece
+                .and_then(|p| fate.get(p.block()).copied())
+                .unwrap_or(Fate::Kept)
+        };
+        for i in idle.iter().filter(|i| fate_of(i) == Fate::Emptied) {
+            if let Some(host) = take_idle(i.at, idle_ms, age, &mut 0) {
+                gone(host, i.at, 0);
+            }
+        }
+        for i in idle.iter().filter(|i| i.piece.is_none()) {
+            if back >= keep.back {
+                break;
+            }
+            if let Some(host) = take_idle(i.at, idle_ms, age, &mut 0) {
+                back += gone(host, i.at, 0);
+            }
+        }
+        // Reserve-driven trimming may start while admissions are still open.
+        // Give quickly reused contents one further turn only with real and
+        // policy headroom. At a closed admission line all unpinned entries
+        // remain candidates in cold -> refault order. Never pin a new byte.
+        let mut grace = if open && memory.is_some_and(|[budget, used, ..]| used < budget / 100 * 90)
+        {
+            KINDS[1].load(Relaxed) / 4
+        } else {
+            0
+        };
+        let mut room = 0u64;
+        for i in idle.iter().filter(|i| fate_of(i) == Fate::Kept) {
+            if room >= keep.room {
+                break;
+            }
+            if let Some(host) = take_idle(i.at, idle_ms, age, &mut grace) {
+                room += gone(host, i.at, 2);
+            }
+        }
+        QUIET.store(if went == 0 { 3 } else { 0 }, Relaxed);
     }
     drop(all);
     if let Some(start) = measured {
@@ -2309,11 +2476,14 @@ pub(crate) fn let_go_idle() {
             ?reuse,
             us = whole_us,
             walked = looked,
-            sorted = by_age.len(),
+            sorted,
             went,
             bytes,
             idle_ms,
-            most,
+            back = keep.back,
+            room = keep.room,
+            emptied,
+            waiting,
             used,
             budget,
             free_heap = crate::pool::texture_room(),
@@ -2489,6 +2659,7 @@ impl HostTexture {
         let bytes = host_bytes(&texture);
         // SAFETY: a live texture.
         let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
+        let piece = crate::pool::piece_of(&texture);
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
         HostTexture {
@@ -2502,6 +2673,8 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
+            piece,
+            leaving_alone: Default::default(),
         }
     }
 }
@@ -2512,6 +2685,9 @@ impl Drop for HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         HOST_TEXTURES[0].fetch_sub(1, Relaxed);
         HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
+        if self.leaving_alone.load(Relaxed) {
+            LEAVING_ALONE.fetch_sub(self.bytes, Relaxed);
+        }
         if self.filled {
             KINDS[0].fetch_sub(1, Relaxed);
             KINDS[1].fetch_sub(self.bytes, Relaxed);

@@ -154,6 +154,13 @@ pub fn set_records(first: u32) {
 pub fn records() -> u32 {
     RECORDS.load(std::sync::atomic::Ordering::Relaxed)
 }
+/// [`RootType::Other`] user words the host fills with the console address
+/// of the bound view heap's (and sampler heap's) first descriptor, low 32
+/// bits: a descriptor the code loads through an address it read from memory
+/// (a table the title keeps in its constant data, P.4) is at
+/// `(address - start) / size` in that heap.
+pub const USER_VIEW_HEAP_START: u32 = 0x108;
+pub const USER_SAMPLER_HEAP_START: u32 = 0x109;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -958,6 +965,7 @@ impl Shader {
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
+        self.m.single_latches();
         let bitcode = self.m.write();
         super::bitcode::census::note(&self.m, &bitcode);
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
