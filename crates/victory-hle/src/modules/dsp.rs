@@ -32,14 +32,14 @@ const CONVOLUTION: u32 = 1;
 const STEREO_OPTIONS: u32 = 2 | 8;
 const NOT_FOR_CONVOLUTION: u32 = 4;
 
-pub struct Dsp {
+pub(crate) struct Dsp {
     max_streams: u32,
     active: Mutex<u32>,
 }
 
 /// What activation describes.
 #[repr(C, packed)]
-pub struct StreamDesc {
+pub(crate) struct StreamDesc {
     kind: u32,
     options: u32,
     frames: u32,
@@ -50,14 +50,14 @@ pub struct StreamDesc {
 
 /// The status block a stream's owner polls.
 #[repr(C)]
-pub struct Status {
+pub(crate) struct Status {
     submitted: u32,
     completed: u32,
     reserved: u32,
     result: HRESULT,
 }
 
-pub struct Stream {
+pub(crate) struct Stream {
     dsp: *mut Dsp,
     frames: u32,
     channels: u32,
@@ -66,14 +66,14 @@ pub struct Stream {
 
 /// One block of work.
 #[repr(C)]
-pub struct Command {
+pub(crate) struct Command {
     gains: [f32; 2],
     input: *const f32,
     output: *mut f32,
     reserved: u64,
 }
 
-pub extern "system" fn XDspConnectWithMaximumStreamLimit(
+pub(crate) extern "system" fn XDspConnectWithMaximumStreamLimit(
     base: *mut c_void,
     base_length: u32,
     ir_seconds: u32,
@@ -108,7 +108,7 @@ pub extern "system" fn XDspConnectWithMaximumStreamLimit(
     S_OK
 }
 
-pub extern "system" fn XDspDisconnect(dsp: *mut Dsp) -> HRESULT {
+pub(crate) extern "system" fn XDspDisconnect(dsp: *mut Dsp) -> HRESULT {
     if dsp.is_null() {
         return E_INVALIDARG;
     }
@@ -130,7 +130,7 @@ fn valid(desc: &StreamDesc) -> bool {
     shape && (options & STEREO_OPTIONS == 0 || channels == 2)
 }
 
-pub extern "system" fn XDspActivate(
+pub(crate) extern "system" fn XDspActivate(
     dsp: *mut Dsp,
     desc: *const StreamDesc,
     status: *mut *const Status,
@@ -183,7 +183,7 @@ pub extern "system" fn XDspActivate(
     S_OK
 }
 
-pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
+pub(crate) extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     if stream.is_null() {
         return E_INVALIDARG;
     }
@@ -196,7 +196,7 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
 }
 
 /// Completes the command at once: its output block is silence.
-pub extern "system" fn XDspSubmitCommand(
+pub(crate) extern "system" fn XDspSubmitCommand(
     stream: *mut Stream,
     command: *const Command,
     ticket: *mut u32,

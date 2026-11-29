@@ -14,6 +14,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi as gdi;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 use windows_sys::Win32::UI::WindowsAndMessaging::{self as wm, HMENU};
 use windows_sys::core::{PCSTR, PCWSTR, w};
@@ -67,7 +68,7 @@ fn register(
     0
 }
 
-pub extern "system" fn RegisterAppStateChangeNotification(
+pub(crate) extern "system" fn RegisterAppStateChangeNotification(
     routine: Option<Routine>,
     context: *mut c_void,
     registration: *mut usize,
@@ -75,13 +76,13 @@ pub extern "system" fn RegisterAppStateChangeNotification(
     register(routines(), routine, context, registration)
 }
 
-pub extern "system" fn UnregisterAppStateChangeNotification(registration: usize) {
+pub(crate) extern "system" fn UnregisterAppStateChangeNotification(registration: usize) {
     routines().retain(|&(id, ..)| id != registration);
 }
 
 /// The host's own version never calls the routine (a desktop app is never
 /// constrained), so a title waiting for it would never suspend.
-pub extern "system" fn RegisterAppConstrainedChangeNotification(
+pub(crate) extern "system" fn RegisterAppConstrainedChangeNotification(
     routine: Option<Routine>,
     context: *mut c_void,
     registration: *mut usize,
@@ -89,14 +90,14 @@ pub extern "system" fn RegisterAppConstrainedChangeNotification(
     register(constrained(), routine, context, registration)
 }
 
-pub extern "system" fn UnregisterAppConstrainedChangeNotification(registration: usize) {
+pub(crate) extern "system" fn UnregisterAppConstrainedChangeNotification(registration: usize) {
     constrained().retain(|&(id, ..)| id != registration);
 }
 
 /// The window procedure a title window had before ours.
 const TITLE_PROC: PCWSTR = w!("victory.wndproc");
 
-pub extern "system" fn CreateWindowExW(
+pub(crate) extern "system" fn CreateWindowExW(
     ex_style: u32,
     class: PCWSTR,
     name: PCWSTR,
@@ -111,18 +112,44 @@ pub extern "system" fn CreateWindowExW(
     param: *const c_void,
 ) -> HWND {
     let (x, y, width, height) = fit(parent, x, y, width, height);
+    let title = if parent.is_null() {
+        w!("VIctory")
+    } else {
+        name
+    };
+    let defer_show = parent.is_null() && (style & wm::WS_VISIBLE) != 0;
+    let create_style = if defer_show {
+        style & !wm::WS_VISIBLE
+    } else {
+        style
+    };
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExW(
-            ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
+            ex_style,
+            class,
+            title,
+            create_style,
+            x,
+            y,
+            width,
+            height,
+            parent,
+            menu,
+            instance,
+            param,
         )
     };
     hook(hwnd);
+    if defer_show && !hwnd.is_null() {
+        // SAFETY: window was just created and hooked with a black background.
+        unsafe { wm::ShowWindow(hwnd, wm::SW_SHOW) };
+    }
     hwnd
 }
 
 /// See [`CreateWindowExW`].
-pub extern "system" fn CreateWindowExA(
+pub(crate) extern "system" fn CreateWindowExA(
     ex_style: u32,
     class: PCSTR,
     name: PCSTR,
@@ -137,13 +164,39 @@ pub extern "system" fn CreateWindowExA(
     param: *const c_void,
 ) -> HWND {
     let (x, y, width, height) = fit(parent, x, y, width, height);
+    let title = if parent.is_null() {
+        c"VIctory".as_ptr().cast()
+    } else {
+        name
+    };
+    let defer_show = parent.is_null() && (style & wm::WS_VISIBLE) != 0;
+    let create_style = if defer_show {
+        style & !wm::WS_VISIBLE
+    } else {
+        style
+    };
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExA(
-            ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
+            ex_style,
+            class,
+            title,
+            create_style,
+            x,
+            y,
+            width,
+            height,
+            parent,
+            menu,
+            instance,
+            param,
         )
     };
     hook(hwnd);
+    if defer_show && !hwnd.is_null() {
+        // SAFETY: window was just created and hooked with a black background.
+        unsafe { wm::ShowWindow(hwnd, wm::SW_SHOW) };
+    }
     hwnd
 }
 
@@ -191,12 +244,7 @@ fn window_limit() -> Option<(i32, i32)> {
     })
 }
 
-fn fit_with_limit(
-    area: &RECT,
-    width: i32,
-    height: i32,
-    limit: Option<(i32, i32)>,
-) -> (i32, i32) {
+fn fit_with_limit(area: &RECT, width: i32, height: i32, limit: Option<(i32, i32)>) -> (i32, i32) {
     let Some((max_width, max_height)) = limit else {
         return fit_into(area, width, height);
     };
@@ -237,7 +285,10 @@ fn hook(hwnd: HWND) {
         let title = wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC);
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
+        let black = gdi::GetStockObject(gdi::BLACK_BRUSH);
+        wm::SetClassLongPtrW(hwnd, wm::GCLP_HBRBACKGROUND, black as isize);
     }
+    super::gameinput::mouse::install(hwnd);
 }
 
 extern "system" fn window_proc(
@@ -246,6 +297,20 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if let Some(result) = super::gameinput::mouse::window_message(hwnd, message, wparam, lparam) {
+        return result;
+    }
+    if message == wm::WM_ERASEBKGND {
+        let mut rect = RECT::default();
+        // SAFETY: `hwnd` is a valid window and `wparam` is the erase HDC.
+        unsafe {
+            if wm::GetClientRect(hwnd, &mut rect) != 0 {
+                let black = gdi::GetStockObject(gdi::BLACK_BRUSH) as gdi::HBRUSH;
+                gdi::FillRect(wparam as gdi::HDC, &rect, black);
+            }
+        }
+        return 1;
+    }
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
@@ -260,6 +325,14 @@ extern "system" fn window_proc(
     // menu. The mouse still opens it from the title bar.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
+    }
+    if message == wm::WM_SETCURSOR
+        && (lparam as u32 & 0xFFFF) == wm::HTCLIENT
+        && super::gameinput::cursor_locked()
+    {
+        // SAFETY: hides the cursor only inside our client area on the UI thread.
+        unsafe { wm::SetCursor(std::ptr::null_mut()) };
+        return 1;
     }
     // SAFETY: the procedure `hook` stored, called the way the system would.
     unsafe {
@@ -482,8 +555,14 @@ mod tests {
             right: 2660,
             bottom: 1490,
         };
-        assert_eq!(fit_with_limit(&area, 3840, 2160, Some((1920, 1080))), (1920, 1080));
-        assert_eq!(fit_with_limit(&area, 640, 480, Some((1920, 1080))), (640, 480));
+        assert_eq!(
+            fit_with_limit(&area, 3840, 2160, Some((1920, 1080))),
+            (1920, 1080)
+        );
+        assert_eq!(
+            fit_with_limit(&area, 640, 480, Some((1920, 1080))),
+            (640, 480)
+        );
         assert_eq!(fit_with_limit(&area, 3840, 2160, None), (2560, 1440));
     }
 
@@ -495,7 +574,10 @@ mod tests {
             right: 1920,
             bottom: 1040,
         };
-        assert_eq!(fit_with_limit(&area, 3840, 2160, Some((2560, 1440))), (1848, 1040));
+        assert_eq!(
+            fit_with_limit(&area, 3840, 2160, Some((2560, 1440))),
+            (1848, 1040)
+        );
         assert_eq!(
             fit_with_limit(&area, wm::CW_USEDEFAULT, 0, Some((1920, 1080))),
             (wm::CW_USEDEFAULT, 0)
@@ -510,7 +592,10 @@ mod tests {
             right: 2560,
             bottom: 1440,
         };
-        assert_eq!(fit_with_limit(&area, 1600, 1200, Some((1920, 1080))), (1440, 1080));
+        assert_eq!(
+            fit_with_limit(&area, 1600, 1200, Some((1920, 1080))),
+            (1440, 1080)
+        );
     }
 
     #[test]

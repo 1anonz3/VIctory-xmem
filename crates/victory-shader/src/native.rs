@@ -156,7 +156,7 @@ pub enum HwStage {
 impl HwStage {
     /// The SGPR holding user-data dword `index`: merged stages (and mesh
     /// shaders, which run as one) have 8 system SGPRs first.
-    pub fn user_sgpr(self, index: u8) -> u8 {
+    pub(crate) fn user_sgpr(self, index: u8) -> u8 {
         match self {
             HwStage::Ls | HwStage::Hs | HwStage::Es | HwStage::Gs | HwStage::Ms => index + 8,
             HwStage::Vs | HwStage::Ps | HwStage::Cs => index,
@@ -184,7 +184,7 @@ impl NativeProgram {
     /// The code with each render target's export patched for its full
     /// 32-bit format, so exports carry the shader's values unconverted (as
     /// the console does at pipeline creation for that format).
-    pub fn patched_code(&self) -> Vec<u8> {
+    pub(crate) fn patched_code(&self) -> Vec<u8> {
         let mut code = self.code.clone();
         if let StageIo::Ps { patches, .. } = &self.io {
             for p in patches {
@@ -317,13 +317,13 @@ pub struct ComputeIo {
 
 impl ComputeIo {
     /// User SGPRs before the system ones.
-    pub fn user_sgprs(&self) -> u8 {
+    pub(crate) fn user_sgprs(&self) -> u8 {
         (self.rsrc2 >> 1 & 0x1F) as u8
     }
 
     /// The SGPR of each enabled thread-group id component, in order after
     /// the user SGPRs, then the thread-group info SGPR if enabled.
-    pub fn system_sgprs(&self) -> ([Option<u8>; 3], Option<u8>) {
+    pub(crate) fn system_sgprs(&self) -> ([Option<u8>; 3], Option<u8>) {
         let mut next = self.user_sgprs();
         let mut take = |bit: u32| {
             (self.rsrc2 >> bit & 1 != 0).then(|| {
@@ -338,19 +338,19 @@ impl ComputeIo {
     /// SGPRs the hardware initializes: the user SGPRs, the enabled system
     /// ones, then the scratch wave offset when scratch is enabled (bit 0).
     /// The ones above hold whatever the previous wave left.
-    pub fn initialized_sgprs(&self) -> u8 {
+    pub(crate) fn initialized_sgprs(&self) -> u8 {
         let (ids, info) = self.system_sgprs();
         let end = ids.into_iter().chain([info]).flatten().map(|s| s + 1).max();
         end.unwrap_or(0).max(self.user_sgprs()) + (self.rsrc2 & 1) as u8
     }
 
     /// Thread id components in v0, v1, v2 (1 to 3).
-    pub fn thread_id_vgprs(&self) -> u8 {
+    pub(crate) fn thread_id_vgprs(&self) -> u8 {
         (self.rsrc2 >> 11 & 3) as u8 + 1
     }
 
     /// LDS bytes per thread group (512-byte granules).
-    pub fn lds_bytes(&self) -> u32 {
+    pub(crate) fn lds_bytes(&self) -> u32 {
         (self.rsrc2 >> 15 & 0x1FF) * 512
     }
 }
@@ -480,7 +480,7 @@ pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
 ///         u8 resource kind (DXIL's), u8 0, u32 register
 ///   0x43  the shader hash (16 B); the last record
 /// ```
-pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
+pub(crate) fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
     if u32_at(part, 4)? != FSPX_VERSION {
         return Err(Malformed("unknown FSPX version"));
     }

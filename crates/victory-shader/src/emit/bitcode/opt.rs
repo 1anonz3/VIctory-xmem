@@ -38,20 +38,20 @@ use super::{
 };
 
 /// Dead-code elimination.
-pub const DEAD: u32 = 1;
+pub(crate) const DEAD: u32 = 1;
 /// Constants folded, identities removed.
-pub const FOLD: u32 = 2;
+pub(crate) const FOLD: u32 = 2;
 /// One instruction for one value.
-pub const REUSE: u32 = 4;
+pub(crate) const REUSE: u32 = 4;
 /// What a branch taken says about its condition.
-pub const FACTS: u32 = 8;
+pub(crate) const FACTS: u32 = 8;
 /// One read for one place within a block, while nothing is stored.
-pub const LOADS: u32 = 16;
+pub(crate) const LOADS: u32 = 16;
 /// Not a pass over the module: the lowering of a first-lane read in a
 /// wave64 program run as two host waves skips the exchange that asks which
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
-pub const FIRST: u32 = 32;
+pub(crate) const FIRST: u32 = 32;
 /// Not a pass over the module either: the lowering reads the dwords of one
 /// console load (`s_buffer_load_dwordx2` to `x16` from an SRV, a
 /// `global_load_dwordx2` to `x4`) by one call for every four of them, not
@@ -59,15 +59,15 @@ pub const FIRST: u32 = 32;
 /// From fxceless/victory-fork c36971b2. On an RX 7900 XTX it is worth nothing:
 /// the yard's frame replayed turn by turn, dispatches and draws 18.47 -> 18.45
 /// ms (12 loops) and 18.23 -> 18.16 (5 loops): the driver joins the loads.
-pub const WIDE: u32 = 64;
+pub(crate) const WIDE: u32 = 64;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS;
+pub(crate) const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS;
 /// Every pass.
-pub const ALL: u32 = MODULE | FIRST | WIDE;
+pub(crate) const ALL: u32 = MODULE | FIRST | WIDE;
 /// The passes that run when nothing says which: every one but [`WIDE`],
 /// which no card has shown a gain for yet (`VICTORY_SHADER_OPT=127` asks
 /// for it).
-pub const DEFAULT: u32 = ALL & !WIDE;
+pub(crate) const DEFAULT: u32 = ALL & !WIDE;
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -469,10 +469,16 @@ impl Module {
                         (Some(x), Some(y)) => Some(x.max(y)),
                         _ => {
                             let other = if code == 35 { 36 } else { 35 };
-                            let (inner, k) = if self.float_k(*b).is_some() { (*a, *b) } else { (*b, *a) };
+                            let (inner, k) = if self.float_k(*b).is_some() {
+                                (*a, *b)
+                            } else {
+                                (*b, *a)
+                            };
                             let k = self.float_k(k).and_then(|_| of(k))?;
                             let V::Inst(j) = inner else { return None };
-                            let Op::Call(_, inner) = &self.insts[j as usize].op else { return None };
+                            let Op::Call(_, inner) = &self.insts[j as usize].op else {
+                                return None;
+                            };
                             let (_, code) = self.int_k(*inner.first()?)?;
                             let low = inner[1..].iter().find(|x| self.float_k(**x).is_some())?;
                             (code == other).then_some(())?;
@@ -713,7 +719,12 @@ impl Module {
                     _ => *p,
                 };
                 match base {
-                    V::Global(g) if self.globals[g as usize].init.is_some() => Effect::Pure,
+                    V::Global(g)
+                        if self.globals[g as usize].init.is_some()
+                            && !self.globals[g as usize].written =>
+                    {
+                        Effect::Pure
+                    }
                     _ => Effect::Reads,
                 }
             }

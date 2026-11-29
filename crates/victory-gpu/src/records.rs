@@ -1,5 +1,8 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::{AcqRel, Acquire, Relaxed, Release}};
+use std::sync::atomic::{
+    AtomicU32, AtomicU64, AtomicUsize,
+    Ordering::{AcqRel, Acquire, Relaxed, Release},
+};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -13,7 +16,8 @@ pub(crate) const BUFFER: u32 = 1 << 31;
 pub(crate) const UNCOVERED: u32 = 1 << 30;
 pub(crate) const SLOT: u32 = victory_shader::emit::RECORD_SLOTS;
 const ROW: usize = 16;
-const ROWS: usize = (victory_shader::emit::RECORDS_ENTRIES + victory_shader::emit::RECORDS_SHAPES) as usize;
+const ROWS: usize =
+    (victory_shader::emit::RECORDS_ENTRIES + victory_shader::emit::RECORDS_SHAPES) as usize;
 const SHARDS: usize = 64;
 const AUDIT: u32 = 8192;
 const LONG: u32 = 64;
@@ -71,69 +75,67 @@ pub(crate) fn count(what: usize, n: u64) {
     STATS[what].fetch_add(n, Relaxed);
 }
 
-pub(crate) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RECORDS").is_none_or(|v| v != "0") && crate::um::on())
-}
-
 pub(crate) fn apart(address: u64, len: u64, format: u32, unordered: bool) {
-    if !on() {
-        return;
-    }
     if STATS[APART].fetch_add(1, Relaxed) < 24 {
-        tracing::warn!(address = format_args!("{address:#x}"), len, format, unordered, covered = covered(address, len), "records: a buffer view read by number is made on a copy apart from title memory");
+        tracing::warn!(
+            address = format_args!("{address:#x}"),
+            len,
+            format,
+            unordered,
+            covered = covered(address, len),
+            "records: a buffer view read by number is made on a copy apart from title memory"
+        );
     }
 }
 
 pub(crate) fn unmade(view: &View) -> bool {
-    if !on() {
-        return false;
-    }
     let Some((start, len)) = range(view).filter(|&(start, len)| start != 0 && len != 0) else {
         return false;
     };
     static SAID: AtomicU32 = AtomicU32::new(0);
     STATS[UNMADE].fetch_add(1, Relaxed);
     if SAID.fetch_add(1, Relaxed) < 16 {
-        tracing::warn!(start = format_args!("{start:#x}"), len, covered = covered(start, len), word = format_args!("{:#x}", crate::descriptor::host::slot_word(view)), "records: a buffer view read by number could not be made yet; it is tried again when it is next named");
+        tracing::warn!(
+            start = format_args!("{start:#x}"),
+            len,
+            covered = covered(start, len),
+            word = format_args!("{:#x}", crate::descriptor::host::slot_word(view)),
+            "records: a buffer view read by number could not be made yet; it is tried again when it is next named"
+        );
     }
     true
 }
 
-pub(crate) fn snapshots() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RECORDS_SNAPSHOT").is_some_and(|v| v == "1"))
-}
-
-pub(crate) fn canon() -> Option<&'static Canon> {
-    static CANON: OnceLock<Option<Canon>> = OnceLock::new();
-    if !on() {
-        return None;
-    }
+pub(crate) fn canon() -> &'static Canon {
+    static CANON: OnceLock<Canon> = OnceLock::new();
     let mut fresh = false;
-    let canon = CANON
-        .get_or_init(|| {
-            fresh = true;
-            Canon::new()
-        })
-        .as_ref();
+    let c = CANON.get_or_init(|| {
+        fresh = true;
+        Canon::new()
+    });
     if fresh {
-        match canon {
-            Some(c) => {
-                READY.store(std::ptr::from_ref(c) as usize, Release);
-                for (chunk, buffer, bytes) in crate::um::mirrors() {
-                    c.show(chunk, &buffer, bytes);
-                }
-                match table() {
-                    Some(t) => c.host.raw_at(victory_shader::emit::records() + 2 * victory_shader::emit::RECORDS_CHUNKS, &t.buffer, t.offset, (ROWS * ROW) as u64),
-                    None => tracing::error!("records: no table of the views' places; buffers read by their records read nothing"),
-                }
-                tracing::info!(slots = SLOTS, first = victory_shader::emit::records(), "records: the card reads the title's view records and its memory by address");
-            }
-            None => tracing::error!("records: no heap of views by record; shaders translated for it read nothing"),
+        READY.store(std::ptr::from_ref(c) as usize, Release);
+        for (chunk, buffer, bytes) in crate::um::mirrors() {
+            c.show(chunk, &buffer, bytes);
         }
+        match table() {
+            Some(t) => c.host.raw_at(
+                victory_shader::emit::records() + 2 * victory_shader::emit::RECORDS_CHUNKS,
+                &t.buffer,
+                t.offset,
+                (ROWS * ROW) as u64,
+            ),
+            None => tracing::error!(
+                "records: no table of the views' places; buffers read by their records read nothing"
+            ),
+        }
+        tracing::info!(
+            slots = SLOTS,
+            first = victory_shader::emit::records(),
+            "records: the card reads the title's view records and its memory by address"
+        );
     }
-    canon
+    c
 }
 
 static READY: AtomicUsize = AtomicUsize::new(0);
@@ -146,9 +148,7 @@ pub(crate) fn mirrored(chunk: usize, buffer: &ID3D12Resource, bytes: u64) {
 }
 
 pub(crate) fn before_send() {
-    if on() {
-        crate::um::mirror_wanted();
-    }
+    crate::um::mirror_wanted();
 }
 
 fn shard_of(key: u64) -> usize {
@@ -177,17 +177,26 @@ fn table() -> Option<&'static Table> {
     TABLE
         .get_or_init(|| {
             let bytes = ROWS * ROW;
-            let wanted = std::env::var_os("VICTORY_RECORDS_CARD").is_none_or(|v| v != "0");
-            let card = wanted.then(|| crate::um::own(bytes, true)).flatten().and_then(|at| {
+            let card = Some(crate::um::own(bytes, true)).flatten().and_then(|at| {
                 let (buffer, offset) = crate::um::mirror_at(at as u64, bytes as u64)?;
-                Some(Table { buffer, offset, data: at })
+                Some(Table {
+                    buffer,
+                    offset,
+                    data: at,
+                })
             });
             let table = match card {
                 Some(table) => table,
                 None => {
                     let (buffer, data) = crate::host::host()?.upload_buffer(bytes as u64)?;
-                    crate::host::name(&buffer, || "where the views of title memory lie, by record".to_owned());
-                    Table { buffer, offset: 0, data: data as usize }
+                    crate::host::name(&buffer, || {
+                        "where the views of title memory lie, by record".to_owned()
+                    });
+                    Table {
+                        buffer,
+                        offset: 0,
+                        data: data as usize,
+                    }
                 }
             };
             unsafe { std::ptr::write_bytes(table.data as *mut u8, 0, bytes) };
@@ -212,9 +221,15 @@ fn row(at: usize, view: Option<&View>) {
     let words = match view.map(|view| (kind(view), view)) {
         Some((Kind::Buffer, view)) => match range(view) {
             Some((start, len)) => {
+                crate::um::lazy::want(start as usize, len as usize);
                 crate::um::cpu_pointer(start, len, "raw address in record");
-                [start as u32, (start >> 32) as u32, len.min(u64::from(u32::MAX)) as u32, crate::descriptor::host::slot_word(view)]
-            },
+                [
+                    start as u32,
+                    (start >> 32) as u32,
+                    len.min(u64::from(u32::MAX)) as u32,
+                    crate::descriptor::host::slot_word(view),
+                ]
+            }
             None => [0; 4],
         },
         Some((Kind::Structure, view)) => {
@@ -232,7 +247,7 @@ fn row(at: usize, view: Option<&View>) {
 
 #[cfg(feature = "diagnostics")]
 pub(crate) fn seen(words: &[u32; 4]) -> Option<(u64, u32, u32)> {
-    use victory_shader::emit::{RECORDS_ENTRIES, RECORD_TAG};
+    use victory_shader::emit::{RECORD_TAG, RECORDS_ENTRIES};
     let t = table()?;
     let [tag, first, second, _] = *words;
     let kind = second >> 30;
@@ -252,7 +267,11 @@ pub(crate) fn seen(words: &[u32; 4]) -> Option<(u64, u32, u32)> {
     let (lo, carry) = at_lo.overflowing_add(off_lo);
     let hi = at_hi.wrapping_add(off_hi).wrapping_add(u32::from(carry));
     let code = second >> 15 & 0x7FFF;
-    let constant_len = if code < 0x4000 { code } else { (code & 0x3FFF) << 8 };
+    let constant_len = if code < 0x4000 {
+        code
+    } else {
+        (code & 0x3FFF) << 8
+    };
     let len = if kind == 1 { constant_len } else { table_len };
     let len = if tag == RECORD_TAG { len } else { 0 };
     Some((u64::from(hi) << 32 | u64::from(lo), len, word))
@@ -261,32 +280,43 @@ pub(crate) fn seen(words: &[u32; 4]) -> Option<(u64, u32, u32)> {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn expected(view: &View) -> Option<(u64, u64, u32, bool, bool)> {
     let (start, len) = range(view)?;
-    Some((start, len, crate::descriptor::host::slot_word(view), typed(view), start == 0 || len == 0 || covered(start, len)))
+    Some((
+        start,
+        len,
+        crate::descriptor::host::slot_word(view),
+        typed(view),
+        start == 0 || len == 0 || covered(start, len),
+    ))
 }
 
 pub(crate) fn entry_made(i: u32, view: Option<&View>) {
-    if on() && i < victory_shader::emit::RECORDS_ENTRIES - 1 {
+    if i < victory_shader::emit::RECORDS_ENTRIES - 1 {
         row(i as usize, view);
     }
 }
 
 pub(crate) fn shape_made(n: u32, view: &View) {
-    if on() {
-        row(victory_shader::emit::RECORDS_ENTRIES as usize + n as usize, Some(view));
-    }
+    row(
+        victory_shader::emit::RECORDS_ENTRIES as usize + n as usize,
+        Some(view),
+    );
 }
 
 impl Canon {
-    fn new() -> Option<Canon> {
+    fn new() -> Canon {
         crate::descriptor::host::probe_view_limit();
-        if victory_shader::emit::records() == 0 {
-            return None;
-        }
-        let heap = crate::descriptor::canon_heap(SLOTS)?;
-        let host = heap.host()?;
+        let made = (victory_shader::emit::records() != 0)
+            .then(|| crate::descriptor::canon_heap(SLOTS))
+            .flatten()
+            .and_then(|heap| heap.host().map(|host| (heap, host)));
+        let Some((heap, host)) = made else {
+            crate::host::fail(format_args!(
+                "records: the heap of views by record could not be made, and shaders read their views through it"
+            ));
+        };
         let host: &'static HostHeap = unsafe { &*std::ptr::from_ref(host) };
         let cells = |n: u32| (0..n).map(|_| AtomicU32::new(0)).collect::<Box<[_]>>();
-        Some(Canon {
+        Canon {
             heap,
             host,
             start: heap.start,
@@ -297,7 +327,7 @@ impl Canon {
             free: Mutex::new(Vec::new()),
             next: AtomicU32::new(1),
             cursor: AtomicU32::new(1),
-        })
+        }
     }
 
     fn show(&self, chunk: usize, buffer: &ID3D12Resource, bytes: u64) {
@@ -307,7 +337,12 @@ impl Canon {
             return;
         }
         self.host.raw_at(first + chunk, buffer, 0, bytes);
-        self.host.raw_uav_at(first + victory_shader::emit::RECORDS_CHUNKS + chunk, buffer, 0, bytes);
+        self.host.raw_uav_at(
+            first + victory_shader::emit::RECORDS_CHUNKS + chunk,
+            buffer,
+            0,
+            bytes,
+        );
     }
 
     pub(crate) fn heap(&self) -> &'static Heap {
@@ -319,7 +354,11 @@ impl Canon {
     }
 
     pub(crate) fn holds(&self, slot: u32, key: u64) -> bool {
-        slot != 0 && self.keys.get(slot as usize).is_some_and(|k| k.load(Acquire) == key)
+        slot != 0
+            && self
+                .keys
+                .get(slot as usize)
+                .is_some_and(|k| k.load(Acquire) == key)
     }
 
     pub(crate) fn touch(&self, slot: u32) {
@@ -426,14 +465,24 @@ impl Canon {
                     self.host.rest(slot);
                     STATS[RESTED].fetch_add(1, Relaxed);
                     if self.refs[slot as usize].load(Acquire) != 0 || aged(slot) < rest {
-                        self.host.mirror(slot, self.handle(slot), matches!(kind(&view), Kind::Buffer));
+                        self.host.mirror(
+                            slot,
+                            self.handle(slot),
+                            matches!(kind(&view), Kind::Buffer),
+                        );
                     }
                     continue;
                 }
             }
             {
-                let mut map = self.shards[shard_of(key)].lock().unwrap_or_else(|e| e.into_inner());
-                if aged(slot) < rest || self.refs[slot as usize].compare_exchange(0, BUSY, AcqRel, Acquire).is_err() {
+                let mut map = self.shards[shard_of(key)]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if aged(slot) < rest
+                    || self.refs[slot as usize]
+                        .compare_exchange(0, BUSY, AcqRel, Acquire)
+                        .is_err()
+                {
                     continue;
                 }
                 map.remove(&key);
@@ -442,19 +491,30 @@ impl Canon {
             }
             self.host.mirror(slot, self.handle(slot), false);
             self.refs[slot as usize].store(0, Release);
-            self.free.lock().unwrap_or_else(|e| e.into_inner()).push(slot);
+            self.free
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(slot);
             STATS[FREED].fetch_add(1, Relaxed);
         }
     }
 
     fn long(&self, rest: u32) -> u32 {
-        let crowded = self.next.load(Relaxed) > SLOTS / 2 && self.free.lock().unwrap_or_else(|e| e.into_inner()).len() < (SLOTS / 16) as usize;
-        if crowded { rest.saturating_mul(LONG) } else { u32::MAX }
+        let crowded = self.next.load(Relaxed) > SLOTS / 2
+            && self.free.lock().unwrap_or_else(|e| e.into_inner()).len() < (SLOTS / 16) as usize;
+        if crowded {
+            rest.saturating_mul(LONG)
+        } else {
+            u32::MAX
+        }
     }
 }
 
 fn typed(view: &View) -> bool {
-    matches!(crate::descriptor::host::view_elements(view), Some((0, false, _)))
+    matches!(
+        crate::descriptor::host::view_elements(view),
+        Some((0, false, _))
+    )
 }
 
 fn range(view: &View) -> Option<(u64, u64)> {
@@ -475,7 +535,8 @@ fn covered(start: u64, len: u64) -> bool {
         return crate::um::covers(start, len);
     }
     let last = start + len - 1;
-    (0..=(last - start) / (16 * PAGE)).all(|step| crate::um::covers(start + step * 16 * PAGE, 1)) && crate::um::covers(last, 1)
+    (0..=(last - start) / (16 * PAGE)).all(|step| crate::um::covers(start + step * 16 * PAGE, 1))
+        && crate::um::covers(last, 1)
 }
 
 enum Kind {
@@ -486,7 +547,9 @@ enum Kind {
 }
 
 fn kind(view: &View) -> Kind {
-    const STRUCTURE: u32 = windows::Win32::Graphics::Direct3D12::D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+    const STRUCTURE: u32 =
+        windows::Win32::Graphics::Direct3D12::D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE
+            .0 as u32;
     let object = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
     match view {
         View::Constant(..) => Kind::Buffer,
@@ -506,19 +569,19 @@ pub(crate) fn describe(view: &View, i: u32, generation: u32) -> u32 {
             if let Some((start, bytes)) = range(view)
                 && start != 0
                 && bytes != 0
-                && !covered(start, bytes)
             {
-                word |= UNCOVERED;
+                crate::um::lazy::want(start as usize, bytes as usize);
+                if !covered(start, bytes) {
+                    word |= UNCOVERED;
+                }
             }
-            if typed(view)
-                && let Some(c) = canon()
-            {
-                word |= c.slot(key_of(i, generation), view, true);
+            if typed(view) {
+                word |= canon().slot(key_of(i, generation), view, true);
             }
             word
         }
         Kind::Structure => BUFFER,
-        Kind::Texture => canon().map_or(0, |c| c.slot(key_of(i, generation), view, false)),
+        Kind::Texture => canon().slot(key_of(i, generation), view, false),
         Kind::Other => 0,
     }
 }
@@ -535,7 +598,9 @@ pub(crate) fn resolve(c: &Canon, handle: u64, words: &[u32; 4]) -> u32 {
     }
     STATS[STALE].fetch_add(1, Relaxed);
     let slot = match crate::descriptor::view_of(words[1], words[2]) {
-        Some(view) if !matches!(kind(&view), Kind::Other) => c.slot(key, &view, words[3] & BUFFER != 0),
+        Some(view) if !matches!(kind(&view), Kind::Other) => {
+            c.slot(key, &view, words[3] & BUFFER != 0)
+        }
         _ => 0,
     };
     if slot != named {
@@ -545,7 +610,7 @@ pub(crate) fn resolve(c: &Canon, handle: u64, words: &[u32; 4]) -> u32 {
 }
 
 pub(crate) fn slot_at(handle: u64) -> Option<u32> {
-    let c = canon()?;
+    let c = canon();
     let words = read(handle);
     if !viewed(&words) {
         return None;
@@ -562,10 +627,8 @@ pub(crate) fn reached(handle: u64) -> bool {
 }
 
 pub(crate) fn told(heap: &Heap, index: u32, handle: u64) {
-    if let Some(c) = canon()
-        && let Some(cell) = heap.named.get(index as usize)
-    {
-        told_at(c, cell, handle);
+    if let Some(cell) = heap.named.get(index as usize) {
+        told_at(canon(), cell, handle);
     }
 }
 
@@ -601,44 +664,32 @@ fn told_at(c: &Canon, cell: &AtomicU32, handle: u64) {
     if slot != 0 && c.host.quick_key(slot) != key_of(words[1], words[2]) {
         c.host.mirror(slot, c.handle(slot), words[3] & BUFFER != 0);
     }
-    if slot != 0 && old != 0 && slot != old && words[3] & BUFFER == 0 && c.host.stand_in(slot, old) {
+    if slot != 0 && old != 0 && slot != old && words[3] & BUFFER == 0 && c.host.stand_in(slot, old)
+    {
         STATS[STOOD].fetch_add(1, Relaxed);
     }
 }
 
 pub(crate) fn forgotten(i: u32, generation: u32) {
-    if !on() {
-        return;
-    }
-    let Some(c) = canon() else {
-        return;
-    };
+    let c = canon();
     let key = key_of(i, generation);
-    let slot = c.shards[shard_of(key)].lock().unwrap_or_else(|e| e.into_inner()).get(&key).copied();
+    let slot = c.shards[shard_of(key)]
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .copied();
     if let Some(slot) = slot {
         c.host.mirror(slot, c.handle(slot), false);
     }
 }
 
 pub(crate) fn round(required: bool) {
-    let Some(c) = canon() else {
-        return;
-    };
+    let c = canon();
     let mut all = 0u64;
     let mut sweep = 0u32;
     crate::descriptor::title_view_heaps(|heap| {
         let (start, count) = (heap.start, heap.count());
-        let end = start + u64::from(count) * 32;
-        let port = crate::port_descriptors::adopted(start);
-        let marks = if port { crate::port_descriptors::take(start).unwrap_or_default() } else { Vec::new() };
-        let mut pages = Vec::new();
-        let events = port && required && crate::port_descriptors::events::drain(start as usize, &mut pages);
-        if events {
-            pages.append(&mut heap.retried());
-        } else if required || !port {
-            pages = heap.changed(start as usize, end as usize);
-        }
-        let mut runs: Vec<(u32, u32)> = marks;
+        let mut runs = crate::port_descriptors::take(start).unwrap_or_default();
         if required && count != 0 {
             let first = heap.audited.load(Relaxed) % count;
             let len = AUDIT.min(count - first);
@@ -646,17 +697,10 @@ pub(crate) fn round(required: bool) {
             runs.push((first, len));
             sweep += count.div_ceil(AUDIT) + 1;
         }
-        for (from, to) in pages {
-            let first = ((from as u64).saturating_sub(start) / 32) as u32;
-            let last = (((to as u64).min(end).saturating_sub(start)).div_ceil(32) as u32).min(count);
-            if first < last {
-                runs.push((first, last - first));
-            }
-        }
         all += runs.iter().map(|&(_, n)| u64::from(n)).sum::<u64>();
         const A_JOB: usize = 64;
         let cells: &[AtomicU32] = &heap.named;
-        crate::land::each_view(true, runs.len().div_ceil(A_JOB), &|n| {
+        crate::jobs::each_view(true, runs.len().div_ceil(A_JOB), &|n| {
             for &(first, len) in runs.chunks(A_JOB).nth(n).unwrap_or_default() {
                 for index in first..(first + len).min(count) {
                     if let Some(cell) = cells.get(index as usize) {
@@ -702,7 +746,11 @@ pub(crate) fn aside(bytes: usize) -> Option<usize> {
     }
     loop {
         let at = side.next.load(Relaxed);
-        let (from, to) = if at + bytes > SIDE { (0, bytes) } else { (at, at + bytes) };
+        let (from, to) = if at + bytes > SIDE {
+            (0, bytes)
+        } else {
+            (at, at + bytes)
+        };
         if side.next.compare_exchange(at, to, AcqRel, Relaxed).is_ok() {
             return Some(side.at + from);
         }
@@ -712,7 +760,11 @@ pub(crate) fn aside(bytes: usize) -> Option<usize> {
 pub(crate) fn copy_aside(list: &crate::host::HostList, from: u64, len: u64) -> Option<u64> {
     if len > MOST {
         if STATS[LEFT].fetch_add(1, Relaxed) < 16 {
-            tracing::warn!(from = format_args!("{from:#x}"), len, "records: title memory outside the card's reach, too long to copy for a draw; it reads nothing");
+            tracing::warn!(
+                from = format_args!("{from:#x}"),
+                len,
+                "records: title memory outside the card's reach, too long to copy for a draw; it reads nothing"
+            );
         }
         return None;
     }
@@ -728,13 +780,35 @@ pub(crate) fn copy_aside(list: &crate::host::HostList, from: u64, len: u64) -> O
 }
 
 pub(crate) fn line(frames: f64) {
-    if !on() {
-        return;
-    }
-    let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
-    let (held, free) = canon().map_or((0, 0), |c| (c.next.load(Relaxed).min(SLOTS), c.free.lock().unwrap_or_else(|e| e.into_inner()).len()));
+    let s: Vec<f64> = STATS
+        .iter()
+        .map(|s| s.swap(0, Relaxed) as f64 / frames)
+        .collect();
+    let c = canon();
+    let (held, free) = (
+        c.next.load(Relaxed).min(SLOTS),
+        c.free.lock().unwrap_or_else(|e| e.into_inner()).len(),
+    );
     tracing::info!(
         "records per frame: {:.0} title slots told, {:.0} changed what they name, {:.1} named a view slot given away; {:.1} view slots made, {:.1} put to rest, {:.1} freed ({held} taken so far, {free} free again), {:.1} stood in for by what their slot showed; {:.0} tables looked at by draws, {:.0} of their views brought up to date ({:.0} not made yet, {:.0} written by the shader, {:.0} after the list changed, {:.0} first in the list); outside the card's reach: {:.0} copied for a draw ({:.1} KB), {:.0} left; {:.2} buffer views by number made on a copy apart from title memory; {:.0} tables' bases given outside the tables looked at; {:.1} views by number not made for want of their memory",
-        s[TOLD], s[MOVED], s[STALE], s[MADE], s[RESTED], s[FREED], s[STOOD], s[SCANNED], s[SLOW], s[FRESH], s[WRITTEN], s[AGAIN], s[FIRST], s[COPIED], s[COPIED_BYTES] / 1024.0, s[LEFT], s[APART], s[UNPLANNED], s[UNMADE]
+        s[TOLD],
+        s[MOVED],
+        s[STALE],
+        s[MADE],
+        s[RESTED],
+        s[FREED],
+        s[STOOD],
+        s[SCANNED],
+        s[SLOW],
+        s[FRESH],
+        s[WRITTEN],
+        s[AGAIN],
+        s[FIRST],
+        s[COPIED],
+        s[COPIED_BYTES] / 1024.0,
+        s[LEFT],
+        s[APART],
+        s[UNPLANNED],
+        s[UNMADE]
     );
 }

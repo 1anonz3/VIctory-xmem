@@ -58,7 +58,7 @@ fn fnv(bytes: &[u8]) -> u64 {
 }
 
 /// Whether modules are counted (`VICTORY_SHADER_CENSUS` set).
-pub fn enabled() -> bool {
+pub(crate) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SHADER_CENSUS").is_some())
 }

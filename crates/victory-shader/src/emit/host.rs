@@ -125,7 +125,8 @@ pub fn create_preferred_device() -> windows::core::Result<ID3D12Device> {
                 };
                 let desc = adapter.GetDesc1()?;
                 let name = String::from_utf16_lossy(&desc.Description);
-                if !software(&desc) && adapter_matches(requested, index, name.trim_end_matches('\0'))
+                if !software(&desc)
+                    && adapter_matches(requested, index, name.trim_end_matches('\0'))
                 {
                     return create(Some(&adapter));
                 }
@@ -213,7 +214,11 @@ impl Host {
     /// The name of the adapter that actually created the device.
     pub fn adapter_name(&self) -> Option<String> {
         let desc = adapter_desc(&self.device).ok()?;
-        Some(String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').to_owned())
+        Some(
+            String::from_utf16_lossy(&desc.Description)
+                .trim_end_matches('\0')
+                .to_owned(),
+        )
     }
 
     /// The maximum wave size and whether the adapter is AMD RDNA, for
@@ -251,7 +256,7 @@ impl Host {
 
     /// The root signature for these stages: user data of stage k is root
     /// parameter k, root views follow.
-    pub fn root_signature_for(
+    pub(crate) fn root_signature_for(
         &self,
         stages: &[(&HostShader, D3D12_SHADER_VISIBILITY)],
     ) -> Result<ID3D12RootSignature, String> {
@@ -369,7 +374,7 @@ impl Host {
         Ok((root, pso))
     }
 
-    pub fn compute_pipeline_with(
+    pub(crate) fn compute_pipeline_with(
         &self,
         root: &ID3D12RootSignature,
         cs: &[u8],
@@ -404,7 +409,10 @@ impl Host {
                 let message = buffer.as_mut_ptr().cast::<D3D12_MESSAGE>();
                 if queue.GetMessage(i, Some(message), &mut len).is_ok() {
                     let m = &*message;
-                    let bytes = std::slice::from_raw_parts(m.pDescription, m.DescriptionByteLength.saturating_sub(1));
+                    let bytes = std::slice::from_raw_parts(
+                        m.pDescription,
+                        m.DescriptionByteLength.saturating_sub(1),
+                    );
                     text.push_str(" | ");
                     text.push_str(&String::from_utf8_lossy(bytes));
                 }
@@ -428,7 +436,7 @@ impl Host {
 
     /// A graphics pipeline with the given root signature; vertex inputs
     /// packed in register order.
-    pub fn pipeline_with(
+    pub(crate) fn pipeline_with(
         &self,
         root: &ID3D12RootSignature,
         vs: &[u8],
@@ -439,7 +447,7 @@ impl Host {
 
     /// As [`Host::pipeline_with`], with a geometry shader between the two
     /// (the rectangle stage, `rect_list_gs`).
-    pub fn pipeline_with_gs(
+    pub(crate) fn pipeline_with_gs(
         &self,
         root: &ID3D12RootSignature,
         vs: &[u8],
@@ -477,9 +485,11 @@ impl Host {
                 pShaderBytecode: ps.as_ptr().cast(),
                 BytecodeLength: ps.len(),
             },
-            GS: gs.map_or(D3D12_SHADER_BYTECODE::default(), |gs| D3D12_SHADER_BYTECODE {
-                pShaderBytecode: gs.as_ptr().cast(),
-                BytecodeLength: gs.len(),
+            GS: gs.map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
+                D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: gs.as_ptr().cast(),
+                    BytecodeLength: gs.len(),
+                }
             }),
             SampleMask: u32::MAX,
             RasterizerState: D3D12_RASTERIZER_DESC {
@@ -539,7 +549,7 @@ impl Host {
 
     /// A mesh pipeline with the given root signature: the pipeline-state
     /// stream form, with the targets [`Host::pipeline_with`] would use.
-    pub fn mesh_pipeline_with(
+    pub(crate) fn mesh_pipeline_with(
         &self,
         root: &ID3D12RootSignature,
         ms: &[u8],

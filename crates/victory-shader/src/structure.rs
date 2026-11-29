@@ -28,8 +28,8 @@ use crate::ir::{EXEC, Exit, Inst, Program, Reg, VCC, Value};
 pub struct Bool(u32);
 
 impl Bool {
-    pub const FALSE: Bool = Bool(0);
-    pub const TRUE: Bool = Bool(1);
+    pub(crate) const FALSE: Bool = Bool(0);
+    pub(crate) const TRUE: Bool = Bool(1);
 }
 
 /// What a variable of [`Bools`] stands for.
@@ -108,7 +108,7 @@ const MAX_MEETS: usize = 1 << 18;
 /// the conditions no lane satisfies, and the case splits it took to find
 /// that out of each.
 #[derive(Debug, Default)]
-pub struct Meets {
+pub(crate) struct Meets {
     none: Map<Box<[u32]>, usize>,
 }
 
@@ -243,7 +243,7 @@ impl Bools {
     /// [`Self::meet`], which looks up in `seen` what earlier calls on these
     /// `Bools` found out and adds what it finds. The answer is the one
     /// `meet` gives.
-    pub fn meet_seen(&self, all: &[(Bool, bool)], seen: &mut Meets) -> bool {
+    pub(crate) fn meet_seen(&self, all: &[(Bool, bool)], seen: &mut Meets) -> bool {
         self.meet_within(all, MAX_MEET, seen)
     }
 
@@ -377,6 +377,15 @@ impl Bools {
     }
 
     /// `b` with each atom that `known` decides replaced by its value.
+    fn alone(&mut self, mut b: Bool) -> Bool {
+        for v in self.vars(b) {
+            if matches!(self.atoms[v as usize], Atom::Quad(_)) {
+                b = self.restrict(b, v, false, &mut Map::default());
+            }
+        }
+        b
+    }
+
     fn given(&mut self, mut b: Bool, known: Bool) -> Bool {
         for v in self.vars(b) {
             let x = self.mk(v, Bool::FALSE, Bool::TRUE);
@@ -437,6 +446,7 @@ pub struct Structured {
     /// Blocks whose closing branch the whole wave takes together ([`structure_wide`]): its
     /// `when` is still the lane's own bit; the wave goes by all of them.
     pub wide: HashSet<usize>,
+    pub helped: HashSet<usize>,
     /// Per block closed by a branch on a lane mask: whether the console takes it when some
     /// lane's `when` holds (`true`) or when every lane's does (`false`).
     pub wave_any: Vec<Option<bool>>,
@@ -468,9 +478,16 @@ pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
 /// stays a guard on every vector instruction, as it is on the console. For a console wave
 /// run as two host waves, which exchange that decision and can then meet (a group barrier)
 /// inside the branch.
-pub fn structure_wide(program: &Program, wide: &HashSet<usize>) -> Result<Structured, ShaderError> {
+pub(crate) fn structure_wide(program: &Program, wide: &HashSet<usize>) -> Result<Structured, ShaderError> {
+    let helped = if wide.is_empty() {
+        helped(program)?
+    } else {
+        HashSet::new()
+    };
     let mut l = Lanes::new(program)?;
     l.wide = wide.clone();
+    l.whole = !helped.is_empty();
+    l.helped = helped;
     loop {
         let execs = l.masks_in_order();
         let cond = l.paths()?;
@@ -483,6 +500,38 @@ pub fn structure_wide(program: &Program, wide: &HashSet<usize>) -> Result<Struct
         }
         l.unresolved.extend(wrong);
         l.derived_phis.extend(new_derived);
+        l.reset();
+    }
+}
+
+fn helped(program: &Program) -> Result<HashSet<usize>, ShaderError> {
+    let kept = program.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+        matches!(i.name(), "s_wqm_b32" | "s_wqm_b64")
+            && matches!(&i.fields, Fields::Sop { src, .. }
+                if !matches!(src.first(), Some(&Operand::Scalar { code, .. }) if code == EXEC))
+    });
+    if !kept {
+        return Ok(HashSet::new());
+    }
+    let mut l = Lanes::new(program)?;
+    loop {
+        l.masks_in_order();
+        let cond = l.paths()?;
+        let (wrong, new_derived) = l.check_joins(&cond);
+        if l.b.overflow {
+            return Err(TOO_LARGE);
+        }
+        let found = if wrong.is_empty() && new_derived.is_empty() {
+            l.helped_now()
+        } else {
+            Vec::new()
+        };
+        if wrong.is_empty() && new_derived.is_empty() && found.is_empty() {
+            return Ok(l.helped);
+        }
+        l.unresolved.extend(wrong);
+        l.derived_phis.extend(new_derived);
+        l.helped.extend(found);
         l.reset();
     }
 }
@@ -532,6 +581,9 @@ struct Lanes<'a> {
     active: HashSet<Value>,
     /// See [`Structured::wide`].
     wide: HashSet<usize>,
+    helped: HashSet<usize>,
+    whole: bool,
+    runs: Vec<Vec<Bool>>,
     /// SCC values of [`Self::scc_lane`] that are set when EVERY lane's bit is (`s_cmp_eq` of
     /// two masks: "no lane differs"); the others are set when some lane's is.
     scc_every: HashSet<Value>,
@@ -615,6 +667,9 @@ impl<'a> Lanes<'a> {
             when: vec![None; blocks.len()],
             active: HashSet::new(),
             wide: HashSet::new(),
+            helped: HashSet::new(),
+            whole: false,
+            runs: vec![Vec::new(); blocks.len()],
             scc_every: HashSet::new(),
             wave_any: vec![None; blocks.len()],
         })
@@ -628,6 +683,7 @@ impl<'a> Lanes<'a> {
         self.scc_lane.clear();
         self.scc_every.clear();
         self.wave_any.fill(None);
+        self.runs.iter_mut().for_each(Vec::clear);
         self.joins.clear();
         self.phi_joins.clear();
         self.phi_join_ids.clear();
@@ -676,10 +732,12 @@ impl<'a> Lanes<'a> {
                     let e = self.exec(inst);
                     execs[b][i] = Some(e);
                     now = Some(e);
+                    self.runs[b].push(e);
                 }
                 self.step(inst, now);
                 if let Some(k) = self.key(|r| inst.write(r), EXEC) {
                     now = self.masks.get(&k).or(self.other.get(&k)).copied();
+                    self.runs[b].extend(now);
                 }
             }
             if let Exit::Branch { .. } = p.blocks[b].exit
@@ -698,6 +756,16 @@ impl<'a> Lanes<'a> {
             // the wave's decision: it says nothing about this lane's own bit
             return c;
         }
+        if self.helped.contains(&q) {
+            return match (self.when[q], self.wave_any[q]) {
+                (Some(w), Some(false)) if taken => self.b.and(c, w),
+                (Some(w), Some(true)) if !taken => {
+                    let nw = self.b.not(w);
+                    self.b.and(c, nw)
+                }
+                _ => c,
+            };
+        }
         match self.when[q] {
             Some(w) if taken => self.b.and(c, w),
             Some(w) => {
@@ -706,6 +774,38 @@ impl<'a> Lanes<'a> {
             }
             None => c,
         }
+    }
+
+    fn helped_now(&mut self) -> Vec<usize> {
+        let mut found = Vec::new();
+        for b in 0..self.p.blocks.len() {
+            if self.helped.contains(&b) {
+                continue;
+            }
+            let (Some(when), Some(any)) = (self.when[b], self.wave_any[b]) else {
+                continue;
+            };
+            let Exit::Branch { taken, not_taken } = self.p.blocks[b].exit else {
+                continue;
+            };
+            let (along, apart) = if any {
+                (taken, self.b.not(when))
+            } else {
+                (not_taken, when)
+            };
+            if self.index[along] <= self.index[b] {
+                continue;
+            }
+            let runs = self.runs[along].clone();
+            let kept = runs.iter().any(|&e| {
+                let alone = self.b.alone(e);
+                self.b.and(e, apart) != Bool::FALSE && self.b.and(alone, apart) == Bool::FALSE
+            });
+            if kept {
+                found.push(b);
+            }
+        }
+        found
     }
 
     /// Joins whose constant fails on some edge, and joins that need another
@@ -857,9 +957,14 @@ impl<'a> Lanes<'a> {
                 .filter(|(lo, hi)| lo != hi)
                 .map(|&(lo, hi)| (hi, lo))
                 .collect(),
-            paired_masks: if self.p.wave64 { self.masks } else { Map::default() },
+            paired_masks: if self.p.wave64 {
+                self.masks
+            } else {
+                Map::default()
+            },
             active: self.active,
             wide: self.wide,
+            helped: self.helped,
             wave_any: self.wave_any,
             scc_some: self
                 .scc_lane
@@ -908,6 +1013,19 @@ impl<'a> Lanes<'a> {
         if let Some(&m) = self.other.get(&k) {
             return (m, false);
         }
+        // A scalar pair can be parked in two VGPR lanes and restored one
+        // dword at a time. The spill pass turns these into scalar moves.
+        // Recover the original lane predicate only when the two words
+        // still come from the same known mask, in their original order.
+        if self.p.wave64 {
+            let source = (self.move_source(k.0), self.move_source(k.1));
+            if source != k
+                && let Some(&m) = self.masks.get(&source)
+            {
+                self.masks.insert(k, m);
+                return (m, true);
+            }
+        }
         let p = self.p;
         let (m, derived) = match self.join(k) {
             Some(join) => join,
@@ -948,6 +1066,20 @@ impl<'a> Lanes<'a> {
         };
         cache.insert(k, m);
         (m, derived)
+    }
+
+    fn move_source(&self, mut value: Value) -> Value {
+        while let Some(&(b, i)) = self.defs.get(&value) {
+            let inst = &self.p.blocks[b].insts[i];
+            let [(Reg::S(_), source)] = inst.reads.as_slice() else {
+                break;
+            };
+            if inst.name() != "s_mov_b32" {
+                break;
+            }
+            value = *source;
+        }
+        value
     }
 
     /// A mask joined by phis at a block entry, and whether a mask coming in
@@ -1096,6 +1228,14 @@ impl<'a> Lanes<'a> {
             }
             "wqm" => {
                 let a = arg(0, self)?;
+                if self.whole {
+                    return Some(SopMasks {
+                        dst: dst.map(|d| (d, Bool::TRUE)),
+                        exec: exec_out.map(|e| (e, Bool::TRUE)),
+                        derived,
+                        scc: Some(Bool::TRUE),
+                    });
+                }
                 let lo = dst.or(exec_out)?.0;
                 let born = self.born(lo);
                 let q = self.b.atom(Atom::Quad(lo), born);
@@ -1258,7 +1398,11 @@ impl<'a> Lanes<'a> {
                     let e = exec.unwrap_or(Bool::TRUE);
                     let own = self.b.given(m, e);
                     if self.b.implies(m, e)
-                        && self.b.support(own).iter().all(|a| matches!(a, Atom::Uniform(_)))
+                        && self
+                            .b
+                            .support(own)
+                            .iter()
+                            .all(|a| matches!(a, Atom::Uniform(_)))
                     {
                         self.scc_lane.insert(scc, own);
                     }
@@ -1729,6 +1873,32 @@ mod tests {
                 Some((Atom::Lane(lo), Bool::FALSE, Bool::TRUE)),
                 "{reader:#x}: vcc_hi was zeroed after the compare"
             );
+        }
+    }
+
+    #[test]
+    fn split_scalar_copies_across_a_branch_preserve_both_words_of_a_wave64_mask() {
+        for (high, intact) in [(0xBE83_036B, true), (0xBE83_036A, false)] {
+            let p = build(
+                &[
+                    0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+                    0xBE84_046A, // s_mov_b64 s[4:5], vcc
+                    0xBF06_0100, // s_cmp_eq_u32 s0, s1
+                    0xBF85_0004, // s_cbranch_scc1 -> join at 32
+                    0xBE82_036A, // s_mov_b32 s2, vcc_lo
+                    high,        // s_mov_b32 s3, vcc_hi (or vcc_lo)
+                    0xBE84_0302, // s_mov_b32 s4, s2
+                    0xBE85_0303, // s_mov_b32 s5, s3
+                    0xBEFE_0404, // s_mov_b64 exec, s[4:5]
+                    0x7E02_0280, // v_mov_b32 v1, 0
+                    S_ENDPGM,
+                ],
+                true,
+            );
+            let s = structure(&p).unwrap();
+            let compare = p.blocks[0].insts[0].write(Reg::S(VCC)).unwrap();
+            let restored = p.blocks[2].insts[0].write(Reg::S(EXEC)).unwrap();
+            assert_eq!(s.masks[&restored] == s.masks[&compare], intact);
         }
     }
 

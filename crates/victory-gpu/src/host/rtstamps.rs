@@ -113,7 +113,9 @@ impl Host {
                 &mut heap,
             )?;
             let heap = heap.ok_or_else(windows::core::Error::empty)?;
-            let back = self.read_back_buffer(16 * PAIRS as u64).ok_or_else(windows::core::Error::empty)?;
+            let back = self
+                .read_back_buffer(16 * PAIRS as u64)
+                .ok_or_else(windows::core::Error::empty)?;
             let mut data = std::ptr::null_mut();
             back.Map(0, None, Some(&mut data))?;
             std::ptr::write_bytes(data.cast::<u8>(), 0, 16 * PAIRS);
@@ -148,11 +150,21 @@ pub(crate) struct Scope<'a>(&'a ID3D12GraphicsCommandList, usize, &'static str, 
 
 impl Drop for Scope<'_> {
     fn drop(&mut self) {
-        after_weighted(self.0, Some(self.1), Kind::Other, self.2.as_ptr() as usize, self.2, self.3);
+        after_weighted(
+            self.0,
+            Some(self.1),
+            Kind::Other,
+            self.2.as_ptr() as usize,
+            self.2,
+            self.3,
+        );
     }
 }
 
-pub(crate) fn port<'a>(get: impl FnOnce() -> &'a ID3D12GraphicsCommandList, label: &'static str) -> Option<Scope<'a>> {
+pub(crate) fn port<'a>(
+    get: impl FnOnce() -> &'a ID3D12GraphicsCommandList,
+    label: &'static str,
+) -> Option<Scope<'a>> {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_PORT_TIMES").is_some_and(|v| v == "1")) {
         return None;
@@ -161,24 +173,44 @@ pub(crate) fn port<'a>(get: impl FnOnce() -> &'a ID3D12GraphicsCommandList, labe
     start(list).map(|pair| Scope(list, pair, label, 1))
 }
 
-pub(crate) fn sample<'a>(get: impl FnOnce() -> &'a ID3D12GraphicsCommandList, label: &'static str) -> Option<Scope<'a>> {
+pub(crate) fn sample<'a>(
+    get: impl FnOnce() -> &'a ID3D12GraphicsCommandList,
+    label: &'static str,
+) -> Option<Scope<'a>> {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_PASS_SAMPLE").is_some_and(|v| v == "1")) { return None; }
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_PASS_SAMPLE").is_some_and(|v| v == "1")) {
+        return None;
+    }
     let mut x = SEQ.fetch_add(1, Relaxed);
     x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
-    if x >> 59 != 0 { return None; }
+    if x >> 59 != 0 {
+        return None;
+    }
     let list = get();
     start(list).map(|pair| Scope(list, pair, label, 32))
 }
 
 /// The second stamp of the dispatch just recorded, and its pair read back.
-pub(crate) fn after(list: &ID3D12GraphicsCommandList, pair: Option<usize>, kind: Kind, pso: usize, name: &str) { 
+pub(crate) fn after(
+    list: &ID3D12GraphicsCommandList,
+    pair: Option<usize>,
+    kind: Kind,
+    pso: usize,
+    name: &str,
+) {
     after_weighted(list, pair, kind, pso, name, 1);
 }
 
-fn after_weighted(list: &ID3D12GraphicsCommandList, pair: Option<usize>, kind: Kind, pso: usize, name: &str, weight: u64) {
+fn after_weighted(
+    list: &ID3D12GraphicsCommandList,
+    pair: Option<usize>,
+    kind: Kind,
+    pso: usize,
+    name: &str,
+    weight: u64,
+) {
     let (Some(pair), Some(ring)) = (pair, RING.get().and_then(Option::as_ref)) else {
         return;
     };
@@ -186,7 +218,14 @@ fn after_weighted(list: &ID3D12GraphicsCommandList, pair: Option<usize>, kind: K
     // (a read-back buffer is always a copy's destination).
     unsafe {
         list.EndQuery(&ring.heap, D3D12_QUERY_TYPE_TIMESTAMP, 2 * pair as u32 + 1);
-        list.ResolveQueryData(&ring.heap, D3D12_QUERY_TYPE_TIMESTAMP, 2 * pair as u32, 2, &ring.back, 16 * pair as u64);
+        list.ResolveQueryData(
+            &ring.heap,
+            D3D12_QUERY_TYPE_TIMESTAMP,
+            2 * pair as u32,
+            2,
+            &ring.back,
+            16 * pair as u64,
+        );
     }
     let mut sums = SUMS.lock().unwrap_or_else(|e| e.into_inner());
     let sums = sums.get_or_insert_with(Default::default);
@@ -258,8 +297,14 @@ pub(crate) fn line(frames: f64) {
             format!("{} {:.1} ms in {:.0}", k.name(), ms(t), n as f64 / frames)
         })
         .collect();
-    kinds.push(format!("{:.1} pairs not written", sums.lost as f64 / frames));
-    tracing::info!("renderer port RT: the card's time on dispatches per frame, by their own stamps (VICTORY_RT_STAMPS=1): {}", kinds.join(", "));
+    kinds.push(format!(
+        "{:.1} pairs not written",
+        sums.lost as f64 / frames
+    ));
+    tracing::info!(
+        "renderer port RT: the card's time on dispatches per frame, by their own stamps (VICTORY_RT_STAMPS=1): {}",
+        kinds.join(", ")
+    );
     let mut top: Vec<(usize, (Kind, u64, u64))> = sums.pipelines.drain().collect();
     top.sort_unstable_by_key(|(_, (_, _, t))| std::cmp::Reverse(*t));
     for (pso, (kind, n, t)) in top.into_iter().take(12) {

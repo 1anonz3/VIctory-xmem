@@ -48,7 +48,13 @@ enum NodeAt {
     /// first 64 bytes and the node's byte in it ([`Lower::bvh_memory`]),
     /// the node's address, for the second half of a 128-byte node, and
     /// whether there is a copy.
-    Memory { handle: V, byte: V, low: V, high: V, mapped: V },
+    Memory {
+        handle: V,
+        byte: V,
+        low: V,
+        high: V,
+        mapped: V,
+    },
 }
 
 /// The ray operands, as floats.
@@ -176,7 +182,9 @@ impl<'a> Lower<'a> {
         };
         let zero = self.s.m.i32(0);
         let gate = self.begin_guarded(guard);
-        if self.ray_probe { self.ray_probe_increment(0, None); }
+        if self.ray_probe {
+            self.ray_probe_increment(0, None);
+        }
         let head = self.cur;
         let (k4, k6, k7) = (self.s.m.i32(4), self.s.m.i32(6), self.s.m.i32(7));
         let kind = self.s.m.bin(head, Bin::And, pointer, k7);
@@ -197,7 +205,9 @@ impl<'a> Lower<'a> {
         self.s.m.terminate(box_end, Term::Br(join));
         self.cur = triangle_block;
         let triangle = self.bvh_triangle(at, kind, &ray);
-        if self.ray_probe { self.ray_probe_triangle(at, [pointer, pointer_high.unwrap_or(zero)], &ray, triangle); }
+        if self.ray_probe {
+            self.ray_probe_triangle(at, [pointer, pointer_high.unwrap_or(zero)], &ray, triangle);
+        }
         let triangle_end = self.cur;
         self.s.m.terminate(triangle_end, Term::Br(join));
         self.cur = join;
@@ -312,7 +322,6 @@ impl<'a> Lower<'a> {
         self.end_guarded(hit, &[]);
     }
 
-
     /// Title memory at `low`/`high` for a node's bytes: the raw view of the
     /// host copy holding the address and the byte in that view
     /// ([`Lower::memory`]: a page the host has no copy of reads zeros and
@@ -325,7 +334,7 @@ impl<'a> Lower<'a> {
             // which is zeros.
             let c = self.cur;
             let slot = self.s.m.i32(slot);
-            let handle = self.s.heap_handle(c, slot, false, false, (11, 0));
+            let handle = self.s.heap_handle(c, slot, false, (11, 0));
             let (base_low, base_high) =
                 (self.s.m.i32(base as u32), self.s.m.i32((base >> 32) as u32));
             let at = self.s.m.bin(c, Bin::Sub, low, base_low);

@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 
 pub mod census;
-pub mod opt;
+pub(crate) mod opt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);
@@ -57,6 +57,7 @@ struct Global {
     space: u32,
     /// An internal constant with this initialiser (a constant table).
     init: Option<u32>,
+    written: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -113,35 +114,35 @@ pub(crate) enum Cast {
 
 /// Compare predicates: floats 0-15, integers 32-41.
 pub(crate) mod pred {
-    pub const FALSE: u8 = 0;
-    pub const OEQ: u8 = 1;
-    pub const OGT: u8 = 2;
-    pub const OGE: u8 = 3;
-    pub const OLT: u8 = 4;
-    pub const OLE: u8 = 5;
+    pub(crate) const FALSE: u8 = 0;
+    pub(crate) const OEQ: u8 = 1;
+    pub(crate) const OGT: u8 = 2;
+    pub(crate) const OGE: u8 = 3;
+    pub(crate) const OLT: u8 = 4;
+    pub(crate) const OLE: u8 = 5;
     // Not emitted: the AMD D3D12 driver treats it as UNE, so `v_cmp_lg`
     // lowers as OLT | OGT instead.
     #[allow(dead_code)]
-    pub const ONE: u8 = 6;
-    pub const ORD: u8 = 7;
-    pub const UNO: u8 = 8;
-    pub const UEQ: u8 = 9;
-    pub const UGT: u8 = 10;
-    pub const UGE: u8 = 11;
-    pub const ULT: u8 = 12;
-    pub const ULE: u8 = 13;
-    pub const UNE: u8 = 14;
-    pub const TRUE: u8 = 15;
-    pub const EQ: u8 = 32;
-    pub const NE: u8 = 33;
-    pub const IUGT: u8 = 34;
-    pub const IUGE: u8 = 35;
-    pub const IULT: u8 = 36;
-    pub const IULE: u8 = 37;
-    pub const SGT: u8 = 38;
-    pub const SGE: u8 = 39;
-    pub const SLT: u8 = 40;
-    pub const SLE: u8 = 41;
+    pub(crate) const ONE: u8 = 6;
+    pub(crate) const ORD: u8 = 7;
+    pub(crate) const UNO: u8 = 8;
+    pub(crate) const UEQ: u8 = 9;
+    pub(crate) const UGT: u8 = 10;
+    pub(crate) const UGE: u8 = 11;
+    pub(crate) const ULT: u8 = 12;
+    pub(crate) const ULE: u8 = 13;
+    pub(crate) const UNE: u8 = 14;
+    pub(crate) const TRUE: u8 = 15;
+    pub(crate) const EQ: u8 = 32;
+    pub(crate) const NE: u8 = 33;
+    pub(crate) const IUGT: u8 = 34;
+    pub(crate) const IUGE: u8 = 35;
+    pub(crate) const IULT: u8 = 36;
+    pub(crate) const IULE: u8 = 37;
+    pub(crate) const SGT: u8 = 38;
+    pub(crate) const SGE: u8 = 39;
+    pub(crate) const SLT: u8 = 40;
+    pub(crate) const SLE: u8 = 41;
 }
 
 #[derive(Debug, Clone)]
@@ -243,7 +244,7 @@ impl Module {
     pub fn void(&mut self) -> Ty {
         self.ty(TypeDef::Void)
     }
-    pub fn int(&mut self, bits: u32) -> Ty {
+    pub(crate) fn int(&mut self, bits: u32) -> Ty {
         self.ty(TypeDef::Int(bits))
     }
     pub fn float(&mut self) -> Ty {
@@ -255,16 +256,16 @@ impl Module {
     pub fn ptr(&mut self, to: Ty) -> Ty {
         self.ty(TypeDef::Ptr(to, 0))
     }
-    pub fn ptr_in(&mut self, to: Ty, space: u32) -> Ty {
+    pub(crate) fn ptr_in(&mut self, to: Ty, space: u32) -> Ty {
         self.ty(TypeDef::Ptr(to, space))
     }
     pub fn array(&mut self, n: u32, of: Ty) -> Ty {
         self.ty(TypeDef::Array(n, of))
     }
-    pub fn named_struct(&mut self, name: &str, fields: Vec<Ty>) -> Ty {
+    pub(crate) fn named_struct(&mut self, name: &str, fields: Vec<Ty>) -> Ty {
         self.ty(TypeDef::Struct(Some(name.into()), fields))
     }
-    pub fn func_ty(&mut self, ret: Ty, params: Vec<Ty>) -> Ty {
+    pub(crate) fn func_ty(&mut self, ret: Ty, params: Vec<Ty>) -> Ty {
         self.ty(TypeDef::Func(ret, params))
     }
 
@@ -282,7 +283,7 @@ impl Module {
         V::Const(i)
     }
 
-    pub fn int_const(&mut self, ty: Ty, v: i64) -> V {
+    pub(crate) fn int_const(&mut self, ty: Ty, v: i64) -> V {
         self.constant(ty, Const::Int(v))
     }
     pub fn i32(&mut self, v: u32) -> V {
@@ -301,11 +302,11 @@ impl Module {
         let t = self.float();
         self.constant(t, Const::Float(bits))
     }
-    pub fn undef(&mut self, ty: Ty) -> V {
+    pub(crate) fn undef(&mut self, ty: Ty) -> V {
         self.constant(ty, Const::Undef)
     }
     /// A constant struct or array of constants.
-    pub fn aggregate(&mut self, ty: Ty, fields: &[V]) -> V {
+    pub(crate) fn aggregate(&mut self, ty: Ty, fields: &[V]) -> V {
         let ids = fields
             .iter()
             .map(|f| match f {
@@ -317,7 +318,7 @@ impl Module {
     }
 
     /// The value of an integer constant; `None` for anything else.
-    pub fn int_value(&self, v: V) -> Option<i64> {
+    pub(crate) fn int_value(&self, v: V) -> Option<i64> {
         match v {
             V::Const(i) => match self.consts[i as usize].1 {
                 Const::Int(x) => Some(x),
@@ -328,7 +329,7 @@ impl Module {
     }
 
     /// Gives constant `old` the content of `new` (both stay valid).
-    pub fn replace_const(&mut self, old: V, new: V) {
+    pub(crate) fn replace_const(&mut self, old: V, new: V) {
         if let (V::Const(o), V::Const(n)) = (old, new) {
             self.consts[o as usize] = self.consts[n as usize].clone();
         }
@@ -360,12 +361,21 @@ impl Module {
             ptr,
             space,
             init: None,
+            written: false,
         });
         V::Global(self.globals.len() as u32 - 1)
     }
 
+    pub(crate) fn variable(&mut self, name: &str, init: V) -> V {
+        let g = self.constant_global(name, init);
+        if let V::Global(n) = g {
+            self.globals[n as usize].written = true;
+        }
+        g
+    }
+
     /// An internal constant global initialised with the constant `init`.
-    pub fn constant_global(&mut self, name: &str, init: V) -> V {
+    pub(crate) fn constant_global(&mut self, name: &str, init: V) -> V {
         let V::Const(i) = init else {
             panic!("a global initialised with a non-constant")
         };
@@ -392,16 +402,7 @@ impl Module {
         self.blocks.len() - 1
     }
 
-    pub fn cursor(&self, block: usize) -> usize {
-        self.blocks[block].body.len()
-    }
-
-    pub fn shortcut(&mut self, block: usize, start: usize, cond: V, yes: [V; 4], no: [V; 4]) -> [V; 4] {
-        self.shortcuts.push((block, start, self.cursor(block), cond));
-        [0, 1, 2, 3].map(|n| self.select(block, cond, yes[n], no[n]))
-    }
-
-    pub fn finish_shortcuts(&mut self) {
+    pub(crate) fn finish_shortcuts(&mut self) {
         for (head, start, end, cond) in std::mem::take(&mut self.shortcuts).into_iter().rev() {
             let (slow, join) = (self.new_block(), self.new_block());
             let old = self.blocks[head].term;
@@ -409,7 +410,9 @@ impl Module {
                 for &id in &self.blocks[succ].phis {
                     if let Op::Phi(incoming) = &mut self.insts[id as usize].op {
                         for (_, pred) in incoming.iter_mut() {
-                            if *pred == head { *pred = join; }
+                            if *pred == head {
+                                *pred = join;
+                            }
                         }
                     }
                 }
@@ -417,7 +420,9 @@ impl Module {
             let mut rest = self.blocks[head].body.split_off(end);
             self.blocks[join].body = rest.split_off(4);
             for &id in &rest {
-                let Op::Select(_, fast, cold) = self.insts[id as usize].op else { unreachable!() };
+                let Op::Select(_, fast, cold) = self.insts[id as usize].op else {
+                    unreachable!()
+                };
                 self.insts[id as usize].op = Op::Phi(vec![(fast, head), (cold, slow)]);
             }
             self.blocks[join].phis = rest;
@@ -428,7 +433,7 @@ impl Module {
         }
     }
 
-    pub fn type_of(&self, v: V) -> Ty {
+    pub(crate) fn type_of(&self, v: V) -> Ty {
         match v {
             V::Global(i) => self.globals[i as usize].ptr,
             V::Const(i) => self.consts[i as usize].0,
@@ -468,7 +473,7 @@ impl Module {
         let ty = self.type_of(t);
         self.push(block, ty, Op::Select(c, t, f))
     }
-    pub fn extract(&mut self, block: usize, agg: V, index: u32) -> V {
+    pub(crate) fn extract(&mut self, block: usize, agg: V, index: u32) -> V {
         let ty = match &self.types[self.type_of(agg).0 as usize] {
             TypeDef::Struct(_, f) => f[index as usize],
             TypeDef::Array(_, t) => *t,
@@ -486,7 +491,7 @@ impl Module {
         self.push(block, ret, Op::Call(i, args))
     }
     /// A phi at the top of `block`; incoming values come with [`Module::set_phi`].
-    pub fn phi(&mut self, block: usize, ty: Ty) -> V {
+    pub(crate) fn phi(&mut self, block: usize, ty: Ty) -> V {
         let i = self.insts.len() as u32;
         self.insts.push(Inst {
             ty,
@@ -522,14 +527,14 @@ impl Module {
         self.push(block, ty, Op::AtomicRmw(op, ptr, value))
     }
     /// The old value of a compare-exchange.
-    pub fn cmpxchg(&mut self, block: usize, ptr: V, expected: V, new: V) -> V {
+    pub(crate) fn cmpxchg(&mut self, block: usize, ptr: V, expected: V, new: V) -> V {
         let (i32t, i1) = (self.type_of(new), self.int(1));
         let pair = self.ty(TypeDef::Struct(None, vec![i32t, i1]));
         let r = self.push(block, pair, Op::CmpXchg(ptr, expected, new));
         self.extract(block, r, 0)
     }
 
-    pub fn set_phi(&mut self, phi: V, incoming: Vec<(V, usize)>) {
+    pub(crate) fn set_phi(&mut self, phi: V, incoming: Vec<(V, usize)>) {
         let V::Inst(i) = phi else { panic!() };
         self.insts[i as usize].op = Op::Phi(incoming);
     }
@@ -537,20 +542,20 @@ impl Module {
         self.blocks[block].term = Some(t);
     }
 
-    pub fn md_str(&mut self, s: &str) -> Md {
+    pub(crate) fn md_str(&mut self, s: &str) -> Md {
         self.mds.push(MdDef::Str(s.into()));
         Md(self.mds.len() as u32 - 1)
     }
-    pub fn md_value(&mut self, v: V) -> Md {
+    pub(crate) fn md_value(&mut self, v: V) -> Md {
         let ty = self.type_of(v);
         self.mds.push(MdDef::Value(ty, v));
         Md(self.mds.len() as u32 - 1)
     }
-    pub fn md_node(&mut self, ops: Vec<Option<Md>>) -> Md {
+    pub(crate) fn md_node(&mut self, ops: Vec<Option<Md>>) -> Md {
         self.mds.push(MdDef::Node(ops));
         Md(self.mds.len() as u32 - 1)
     }
-    pub fn named_md(&mut self, name: &str, nodes: Vec<Md>) {
+    pub(crate) fn named_md(&mut self, name: &str, nodes: Vec<Md>) {
         self.named.push((name.into(), nodes));
     }
 
@@ -656,7 +661,7 @@ impl Module {
             // + 1, linkage (external 0, internal 3), log2 alignment + 1,
             // section]
             let (constant, init, linkage) = match g.init {
-                Some(i) => (1, first_const + u64::from(i) + 1, 3),
+                Some(i) => (u64::from(!g.written), first_const + u64::from(i) + 1, 3),
                 None => (0, 0, 0),
             };
             w.record(

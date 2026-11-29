@@ -4,13 +4,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
 use windows_sys::Win32::System::Memory as mem;
 
 use crate::inplace::Placed;
 
 mod cpu_reservation;
+pub mod lazy;
 pub(crate) use cpu_reservation::{cpu_ask, cpu_pointer};
 
 const K64: usize = 64 << 10;
@@ -35,6 +35,8 @@ const HOST_COHERENT: u32 = 4;
 const HOST_CACHED: u32 = 8;
 const READ_WRITE: u32 = 3;
 const ALIAS_SPACE: u32 = 0x8000_0000;
+const HIDDEN: u32 = 0x4000_0000;
+const REVEAL: u32 = 0x2000_0000;
 const STRIDE: usize = 2 << 30;
 const CHUNK: usize = 0xf000_0000;
 
@@ -160,18 +162,19 @@ struct UnmapInfo {
     memory: u64,
 }
 
-type CreateInstance = unsafe extern "system" fn(*const InstanceCreateInfo, *const c_void, *mut usize) -> i32;
+type CreateInstance =
+    unsafe extern "system" fn(*const InstanceCreateInfo, *const c_void, *mut usize) -> i32;
 type EnumerateDevices = unsafe extern "system" fn(usize, *mut u32, *mut usize) -> i32;
 type GetProperties = unsafe extern "system" fn(usize, *mut DeviceProperties);
 type GetMemoryProperties = unsafe extern "system" fn(usize, *mut MemoryProperties);
-type CreateDevice = unsafe extern "system" fn(usize, *const DeviceCreateInfo, *const c_void, *mut usize) -> i32;
-type Allocate = unsafe extern "system" fn(usize, *const AllocateInfo, *const c_void, *mut u64) -> i32;
+type CreateDevice =
+    unsafe extern "system" fn(usize, *const DeviceCreateInfo, *const c_void, *mut usize) -> i32;
+type Allocate =
+    unsafe extern "system" fn(usize, *const AllocateInfo, *const c_void, *mut u64) -> i32;
 type Free = unsafe extern "system" fn(usize, u64, *const c_void);
 type Map = unsafe extern "system" fn(usize, u64, u64, u64, u32, *mut *mut c_void) -> i32;
 type Map2 = unsafe extern "system" fn(usize, *const MapInfo, *mut *mut c_void) -> i32;
 type Unmap2 = unsafe extern "system" fn(usize, *const UnmapInfo) -> i32;
-
-pub(crate) static VRAM_READ: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 static VRAM_LOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
 static VRAM_HIGH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -191,7 +194,6 @@ struct State {
     spans: BTreeMap<usize, usize>,
     cpu_spans: BTreeMap<usize, usize>,
     mirrors: BTreeMap<usize, (ID3D12Heap, ID3D12Resource, u64)>,
-    foreign: BTreeMap<usize, usize>,
     phases: BTreeMap<(usize, u64), ID3D12Resource>,
     refused: bool,
     seq: u64,
@@ -227,6 +229,9 @@ unsafe impl Send for Um {}
 unsafe impl Sync for Um {}
 
 static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static LIVE_VRAM: AtomicU64 = AtomicU64::new(0);
+
+const VRAM_CAP_BYTES: u64 = 1 << 30;
 
 const PAGES: usize = 1 << 21;
 static COVER: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
@@ -241,7 +246,8 @@ static CARD: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64]
 // pages. Counting the enclosing console page would misattribute its RAM
 // neighbours to the BAR and would not prove a complete GPU mapping.
 const PTE: usize = 4096;
-static VRAM_PTES: [AtomicU64; SPACE.1 / (64 * PTE)] = [const { AtomicU64::new(0) }; SPACE.1 / (64 * PTE)];
+static VRAM_PTES: [AtomicU64; SPACE.1 / (64 * PTE)] =
+    [const { AtomicU64::new(0) }; SPACE.1 / (64 * PTE)];
 
 fn pte_words(a: usize, b: usize) -> impl Iterator<Item = (usize, u64)> {
     let (first, end) = (a / PTE, b.div_ceil(PTE));
@@ -254,7 +260,9 @@ fn pte_words(a: usize, b: usize) -> impl Iterator<Item = (usize, u64)> {
 
 fn mark_vram(at: usize, len: usize, set: bool) {
     let (a, b) = (at.max(SPACE.0), at.saturating_add(len).min(SPACE.1));
-    if a >= b { return; }
+    if a >= b {
+        return;
+    }
     for (i, mask) in pte_words(a, b) {
         if mask == u64::MAX {
             VRAM_PTES[i].store(if set { mask } else { 0 }, Ordering::Release);
@@ -264,11 +272,6 @@ fn mark_vram(at: usize, len: usize, set: bool) {
             VRAM_PTES[i].fetch_and(!mask, Ordering::Release);
         }
     }
-}
-
-fn on_card(at: usize) -> bool {
-    let page = at / PTE;
-    VRAM_PTES[page / 64].load(Ordering::Acquire) & (1u64 << (page % 64)) != 0
 }
 
 static REFUSED: AtomicBool = AtomicBool::new(false);
@@ -347,7 +350,10 @@ pub(crate) fn gpu_at(at: u64, len: u64) -> Option<u64> {
     }
     match MIRROR_GPU.get(chunk)?.load(Ordering::Acquire) {
         0 => None,
-        gpu => Some(gpu + (at - base)),
+        gpu => {
+            lazy::want(at as usize, len as usize);
+            Some(gpu + (at - base))
+        }
     }
 }
 
@@ -355,13 +361,23 @@ pub(crate) fn mirror_at(at: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
     if !covers(at, len) {
         return None;
     }
+    let found = mirror_over(at, len)?;
+    lazy::want(at as usize, len as usize);
+    Some(found)
+}
+
+pub(crate) fn mirror_over(at: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
+    if at < SPACE.0 as u64 || at.saturating_add(len) > SPACE.1 as u64 {
+        return None;
+    }
     let chunk = (at as usize - SPACE.0) / STRIDE;
-    let base = (SPACE.0 + chunk * STRIDE) as u64;
-    if at - base + len > CHUNK as u64 {
+    let base = SPACE.0 + chunk * STRIDE;
+    let offset = at - base as u64;
+    if offset + len > CHUNK.min(SPACE.1 - base) as u64 {
         return None;
     }
     if let Some((_, buffer, _)) = mirrored(chunk) {
-        return Some((buffer, at - base));
+        return Some((buffer, offset));
     }
     let um = get()?;
     let mut state = um.state();
@@ -372,7 +388,7 @@ pub(crate) fn mirror_at(at: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
         mirror(&mut state, chunk)?;
     }
     let (_, buffer, _) = state.mirrors.get(&chunk)?;
-    Some((buffer.clone(), at - base))
+    Some((buffer.clone(), offset))
 }
 
 pub(crate) fn mirrors() -> Vec<(usize, ID3D12Resource, u64)> {
@@ -380,7 +396,17 @@ pub(crate) fn mirrors() -> Vec<(usize, ID3D12Resource, u64)> {
         return Vec::new();
     };
     let state = um.state();
-    state.mirrors.iter().map(|(&chunk, (_, buffer, _))| (chunk, buffer.clone(), CHUNK.min(SPACE.1 - SPACE.0 - chunk * STRIDE) as u64)).collect()
+    state
+        .mirrors
+        .iter()
+        .map(|(&chunk, (_, buffer, _))| {
+            (
+                chunk,
+                buffer.clone(),
+                CHUNK.min(SPACE.1 - SPACE.0 - chunk * STRIDE) as u64,
+            )
+        })
+        .collect()
 }
 
 pub(crate) fn mirror_wanted() {
@@ -406,7 +432,11 @@ pub(crate) fn own(bytes: usize, card: bool) -> Option<usize> {
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     const REACH: usize = 0xE000_0000;
     get()?;
-    let (lowest, highest) = if card { (REACH, SPACE.1) } else { (SPACE.0, REACH) };
+    let (lowest, highest) = if card {
+        (REACH, SPACE.1)
+    } else {
+        (SPACE.0, REACH)
+    };
     let mut requirements = mem::MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
         HighestEndingAddress: (highest - 1) as *mut c_void,
@@ -417,7 +447,15 @@ pub(crate) fn own(bytes: usize, card: bool) -> Option<usize> {
     parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
     let bytes = bytes.next_multiple_of(CELL);
     let at = unsafe {
-        mem::VirtualAlloc2(GetCurrentProcess(), std::ptr::null_mut(), bytes, mem::MEM_RESERVE | mem::MEM_COMMIT, mem::PAGE_READWRITE, &mut parameter, 1)
+        mem::VirtualAlloc2(
+            GetCurrentProcess(),
+            std::ptr::null_mut(),
+            bytes,
+            mem::MEM_RESERVE | mem::MEM_COMMIT,
+            mem::PAGE_READWRITE,
+            &mut parameter,
+            1,
+        )
     } as usize;
     if at == 0 {
         return None;
@@ -438,11 +476,10 @@ fn symbol<T: Copy>(library: *mut c_void, name: &std::ffi::CStr) -> Option<T> {
 }
 
 fn card_memory(memory: &MemoryProperties) -> Option<u32> {
-    if !std::env::var("VICTORY_UNIFIED_VRAM").is_ok_and(|v| v.trim() == "1") {
-        return None;
-    }
     let kinds = &memory.kinds[..memory.types as usize];
-    let kind = kinds.iter().position(|k| k.flags == DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT)?;
+    let kind = kinds
+        .iter()
+        .position(|k| k.flags == DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT)?;
     let reached = memory.heap[kinds[kind].heap as usize].size;
     if reached < 4 << 30 {
         tracing::warn!(
@@ -455,9 +492,6 @@ fn card_memory(memory: &MemoryProperties) -> Option<u32> {
 }
 
 fn load() -> Option<Um> {
-    if std::env::var("VICTORY_UNIFIED").is_ok_and(|v| v.trim() == "0") {
-        return None;
-    }
     let library = unsafe { LoadLibraryA(c"vulkan-1.dll".as_ptr().cast()) };
     if library.is_null() {
         return None;
@@ -465,7 +499,8 @@ fn load() -> Option<Um> {
     let create_instance: CreateInstance = symbol(library, c"vkCreateInstance")?;
     let enumerate: EnumerateDevices = symbol(library, c"vkEnumeratePhysicalDevices")?;
     let properties: GetProperties = symbol(library, c"vkGetPhysicalDeviceProperties")?;
-    let memory_properties: GetMemoryProperties = symbol(library, c"vkGetPhysicalDeviceMemoryProperties")?;
+    let memory_properties: GetMemoryProperties =
+        symbol(library, c"vkGetPhysicalDeviceMemoryProperties")?;
     let create_device: CreateDevice = symbol(library, c"vkCreateDevice")?;
     let allocate: Allocate = symbol(library, c"vkAllocateMemory")?;
     let free: Free = symbol(library, c"vkFreeMemory")?;
@@ -512,7 +547,9 @@ fn load() -> Option<Um> {
     let mut memory: MemoryProperties = unsafe { std::mem::zeroed() };
     unsafe { memory_properties(physical, &mut memory) };
     let kinds = &memory.kinds[..memory.types as usize];
-    let ram = kinds.iter().position(|k| k.flags == HOST_VISIBLE | HOST_COHERENT | HOST_CACHED)? as u32;
+    let ram = kinds
+        .iter()
+        .position(|k| k.flags == HOST_VISIBLE | HOST_COHERENT | HOST_CACHED)? as u32;
     let vram = card_memory(&memory);
 
     let priority = 1.0f32;
@@ -557,7 +594,6 @@ fn load() -> Option<Um> {
             spans: BTreeMap::new(),
             cpu_spans: BTreeMap::new(),
             mirrors: BTreeMap::new(),
-            foreign: BTreeMap::new(),
             phases: BTreeMap::new(),
             refused: false,
             seq: 0,
@@ -566,25 +602,45 @@ fn load() -> Option<Um> {
     };
     let (anchor, window, _) = um.memory(K64 as u64, false)?;
     um.anchor = anchor;
-    let probe = unsafe { mem::VirtualAlloc(std::ptr::null(), K64, mem::MEM_RESERVE | mem::MEM_COMMIT, mem::PAGE_READWRITE) };
+    let probe = unsafe {
+        mem::VirtualAlloc(
+            std::ptr::null(),
+            K64,
+            mem::MEM_RESERVE | mem::MEM_COMMIT,
+            mem::PAGE_READWRITE,
+        )
+    };
     if probe.is_null() {
         return None;
     }
-    let shown = um.show(anchor, 0, K64, probe as usize) && unsafe {
-        (window as *mut u64).write_volatile(0x756e_6966_6965_6421);
-        (probe as *const u64).read_volatile() == 0x756e_6966_6965_6421
-    };
+    let shown = um.show(anchor, 0, K64, probe as usize)
+        && unsafe {
+            (window as *mut u64).write_volatile(0x756e_6966_6965_6421);
+            (probe as *const u64).read_volatile() == 0x756e_6966_6965_6421
+        };
     um.hide(probe as usize, K64);
     unsafe { mem::VirtualFree(probe, 0, mem::MEM_RELEASE) };
     if !shown {
-        tracing::info!("unified memory: the driver does not show card memory at an address of ours; copies as before");
+        tracing::info!(
+            "unified memory: the driver does not show card memory at an address of ours"
+        );
         return None;
     }
     if !um.declare(SPACE.0, SPACE.1 - SPACE.0) {
-        tracing::info!("unified memory: the driver does not take the title's address space; copies as before");
+        tracing::info!("unified memory: the driver does not take the title's address space");
         return None;
     }
-    tracing::info!(ram, ?vram, "unified memory: title graphics memory is the card driver's own, shown to the title where it asks");
+    if !lazy::probe(&um) || !lazy::probe_card(&um) {
+        tracing::error!(
+            "unified memory: the driver does not map title pages on demand (not the RADV that setup.sh builds, or RADV_VUM_KEEP is not set)"
+        );
+        return None;
+    }
+    tracing::info!(
+        ram,
+        ?vram,
+        "unified memory: title graphics memory is the card driver's own, shown to the title where it asks"
+    );
     Some(um)
 }
 
@@ -599,17 +655,26 @@ impl Um {
     }
 
     fn memory(&self, bytes: u64, combined: bool) -> Option<(u64, usize, bool)> {
+        let cap = VRAM_CAP_BYTES;
+        let fits_vram = cap == 0 || LIVE_VRAM.load(Ordering::Relaxed).saturating_add(bytes) <= cap;
         if combined
+            && fits_vram
             && let Some(kind) = self.vram
             && let Some((memory, window)) = self.memory_of(bytes, kind)
         {
+            LIVE_VRAM.fetch_add(bytes, Ordering::Relaxed);
             return Some((memory, window, true));
         }
-        self.memory_of(bytes, self.ram).map(|(memory, window)| (memory, window, false))
+        self.memory_of(bytes, self.ram)
+            .map(|(memory, window)| (memory, window, false))
     }
 
     fn memory_of(&self, bytes: u64, memory_type: u32) -> Option<(u64, usize)> {
-        let export = ExportInfo { kind: EXPORT_MEMORY_ALLOCATE_INFO, next: std::ptr::null(), handles: OPAQUE_WIN32 };
+        let export = ExportInfo {
+            kind: EXPORT_MEMORY_ALLOCATE_INFO,
+            next: std::ptr::null(),
+            handles: OPAQUE_WIN32,
+        };
         let info = AllocateInfo {
             kind: MEMORY_ALLOCATE_INFO,
             next: (&raw const export).cast(),
@@ -617,15 +682,26 @@ impl Um {
             memory_type,
         };
         let mut memory = 0u64;
-        let allocated = unsafe { (self.allocate)(self.device, &info, std::ptr::null(), &mut memory) };
+        let allocated =
+            unsafe { (self.allocate)(self.device, &info, std::ptr::null(), &mut memory) };
         if allocated != 0 {
-            tracing::warn!(mb = bytes >> 20, memory_type, result = allocated, "unified memory: the driver gave no memory");
+            tracing::warn!(
+                mb = bytes >> 20,
+                memory_type,
+                result = allocated,
+                "unified memory: the driver gave no memory"
+            );
             return None;
         }
         let mut window = std::ptr::null_mut();
         let mapped = unsafe { (self.map)(self.device, memory, 0, u64::MAX, 0, &mut window) };
         if mapped != 0 || window.is_null() {
-            tracing::warn!(mb = bytes >> 20, memory_type, result = mapped, "unified memory: the driver's memory not mapped");
+            tracing::warn!(
+                mb = bytes >> 20,
+                memory_type,
+                result = mapped,
+                "unified memory: the driver's memory not mapped"
+            );
             unsafe { (self.free)(self.device, memory, std::ptr::null()) };
             return None;
         }
@@ -633,14 +709,33 @@ impl Um {
     }
 
     fn show(&self, memory: u64, offset: u64, len: usize, at: usize) -> bool {
+        self.show_as(memory, offset, len, at, READ_WRITE)
+    }
+
+    fn show_card(&self, memory: u64, len: usize, at: usize) -> bool {
+        self.show_as(memory, 0, len, at, 0)
+    }
+
+    fn reveal(&self, at: usize, len: usize) -> bool {
+        self.show_as(self.anchor, 0, len, at, REVEAL)
+    }
+
+    fn show_as(&self, memory: u64, offset: u64, len: usize, at: usize, protection: u32) -> bool {
         let alias = AliasInfo {
             kind: MEMORY_ALIAS_INFO_RADV,
             next: std::ptr::null(),
             address: at as *mut c_void,
             size: 0,
-            protection: READ_WRITE,
+            protection,
         };
-        let info = MapInfo { kind: MEMORY_MAP_INFO, next: (&raw const alias).cast(), flags: 0, memory, offset, size: len as u64 };
+        let info = MapInfo {
+            kind: MEMORY_MAP_INFO,
+            next: (&raw const alias).cast(),
+            flags: 0,
+            memory,
+            offset,
+            size: len as u64,
+        };
         let mut out = std::ptr::null_mut();
         unsafe { (self.map2)(self.device, &info, &mut out) == 0 && out as usize == at }
     }
@@ -653,7 +748,14 @@ impl Um {
             size: 0,
             protection: ALIAS_SPACE,
         };
-        let info = MapInfo { kind: MEMORY_MAP_INFO, next: (&raw const alias).cast(), flags: 0, memory: self.anchor, offset: 0, size: len as u64 };
+        let info = MapInfo {
+            kind: MEMORY_MAP_INFO,
+            next: (&raw const alias).cast(),
+            flags: 0,
+            memory: self.anchor,
+            offset: 0,
+            size: len as u64,
+        };
         let mut out = std::ptr::null_mut();
         unsafe { (self.map2)(self.device, &info, &mut out) == 0 }
     }
@@ -666,28 +768,56 @@ impl Um {
             size: len as u64,
             protection: 0,
         };
-        let info = UnmapInfo { kind: MEMORY_UNMAP_INFO, next: (&raw const alias).cast(), flags: 0, memory: self.anchor };
+        let info = UnmapInfo {
+            kind: MEMORY_UNMAP_INFO,
+            next: (&raw const alias).cast(),
+            flags: 0,
+            memory: self.anchor,
+        };
         unsafe { (self.unmap2)(self.device, &info) == 0 }
     }
 }
 
-pub fn on() -> bool {
-    get().is_some()
+/// Title memory is the card's memory or the title does not run.
+pub fn require() {
+    if get().is_none() {
+        tracing::error!(
+            "unified memory is not there: this needs an AMD card with resizable BAR on and the RADV that setup.sh builds"
+        );
+        std::process::exit(1);
+    }
 }
 
 pub fn pool(bytes: u64, combined: bool) -> Option<(u32, usize)> {
     let um = get()?;
     let (memory, window, vram) = um.memory(bytes, combined)?;
     let mut state = um.state();
-    let id = state.pools.iter().position(|p| p.is_none()).unwrap_or(state.pools.len());
-    let pool = Some(Pool { memory, bytes, vram, views: 0, dead: false, places: Vec::new() });
+    let id = state
+        .pools
+        .iter()
+        .position(|p| p.is_none())
+        .unwrap_or(state.pools.len());
+    let pool = Some(Pool {
+        memory,
+        bytes,
+        vram,
+        views: 0,
+        dead: false,
+        places: Vec::new(),
+    });
     if id == state.pools.len() {
         state.pools.push(pool);
     } else {
         state.pools[id] = pool;
     }
     STATS[if vram { 1 } else { 0 }].fetch_add(bytes, Ordering::Relaxed);
-    tracing::debug!(id, kb = bytes >> 10, vram, "unified memory: a pool of title memory in the card driver's own");
+    lazy::pool_opened(id, window, bytes);
+    tracing::debug!(
+        id,
+        kb = bytes >> 10,
+        vram,
+        "unified memory: a pool of title memory in the card driver's own"
+    );
     Some((id as u32, window))
 }
 
@@ -703,13 +833,23 @@ pub fn pool_gone(id: u32) {
     card(pool);
     if pool.views == 0 {
         let memory = pool.memory;
+        let was_vram = pool.vram;
+        let bytes = pool.bytes;
         state.pools[id as usize] = None;
         drop(state);
+        if was_vram {
+            LIVE_VRAM.fetch_sub(bytes, Ordering::Relaxed);
+        }
+        let _closed = lazy::pool_closing(id as usize);
         unsafe { (um.free)(um.device, memory, std::ptr::null()) };
     }
 }
 
 pub fn alias(id: u32, offset: u64, len: usize, at: usize) -> bool {
+    map(id, offset, len, at, READ_WRITE)
+}
+
+fn map(id: u32, offset: u64, len: usize, at: usize, protection: u32) -> bool {
     let Some(um) = get() else {
         return false;
     };
@@ -724,15 +864,20 @@ pub fn alias(id: u32, offset: u64, len: usize, at: usize) -> bool {
     let vram = pool.vram;
     forget(um, &mut state, at, len);
     state.touched(at, len);
-    if !um.show(memory, offset, len, at) {
+    let shown = um.show_as(memory, offset, len, at, protection);
+    if !shown {
+        crate::texture::ledger::hidden(at, len);
         return false;
     }
+    crate::texture::ledger::shown(at, len, id, offset);
     if vram {
         VRAM_LOW.fetch_min(at, Ordering::Relaxed);
         VRAM_HIGH.fetch_max(at + len, Ordering::Relaxed);
         // The winsys accepted this mapping with aligned address, offset and size.
         mark_vram(at, len, true);
-        if crate::texture::action_memory::on() { tracing::info!(start=at, bytes=len, physical=id, "IBS card map"); }
+        if crate::texture::action_memory::on() {
+            tracing::info!(start = at, bytes = len, physical = id, "IBS card map");
+        }
     }
     want_visible(&state, at, len);
     let first = state.views.is_empty();
@@ -757,8 +902,16 @@ pub fn alias(id: u32, offset: u64, len: usize, at: usize) -> bool {
 
 fn forget(um: &Um, state: &mut State, at: usize, len: usize) {
     let end = at + len;
-    let first = state.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at).map(|(base, _)| *base);
-    let hit: Vec<usize> = first.into_iter().chain(state.views.range(at + 1..end).map(|(base, _)| *base)).collect();
+    let first = state
+        .views
+        .range(..=at)
+        .next_back()
+        .filter(|(base, view)| *base + view.0 > at)
+        .map(|(base, _)| *base);
+    let hit: Vec<usize> = first
+        .into_iter()
+        .chain(state.views.range(at + 1..end).map(|(base, _)| *base))
+        .collect();
     for base in hit {
         let Some((bytes, id)) = state.views.remove(&base) else {
             continue;
@@ -783,7 +936,9 @@ fn forget(um: &Um, state: &mut State, at: usize, len: usize) {
         if pool.vram {
             mark(&CARD, from, to - from, false);
             mark_vram(from, to - from, false);
-            if crate::texture::action_memory::on() { tracing::info!(start=from, bytes=to-from, "IBS card unmap"); }
+            if crate::texture::action_memory::on() {
+                tracing::info!(start = from, bytes = to - from, "IBS card unmap");
+            }
             pool.places.retain(|&(place, _)| place != base);
             pool.places.extend(left.into_iter().flatten());
             card(pool);
@@ -791,7 +946,11 @@ fn forget(um: &Um, state: &mut State, at: usize, len: usize) {
         pool.views = pool.views + pieces - 1;
         if pool.dead && pool.views == 0 {
             let memory = pool.memory;
+            if pool.vram {
+                LIVE_VRAM.fetch_sub(pool.bytes, Ordering::Relaxed);
+            }
             state.pools[id as usize] = None;
+            let _closed = lazy::pool_closing(id as usize);
             unsafe { (um.free)(um.device, memory, std::ptr::null()) };
         }
     }
@@ -805,6 +964,7 @@ pub fn unalias(at: usize, len: usize) -> bool {
     state.touched(at, len);
     let done = um.hide(at, len);
     forget(um, &mut state, at, len);
+    crate::texture::ledger::hidden(at, len);
     STATS[3].fetch_add(1, Ordering::Relaxed);
     done
 }
@@ -819,25 +979,18 @@ fn want_visible(state: &State, at: usize, len: usize) {
     if let Some((&base, &bytes)) = state.cpu_spans.range(..=at).next_back() {
         p = p.max(base.saturating_add(bytes).min(end));
     }
-    if p >= end { return; }
-    for (&base, &bytes) in state.cpu_spans.range(p..end) {
-        if base > p { want(p, base - p); }
-        p = p.max(base.saturating_add(bytes));
-    }
-    if p < end { want(p, end - p); }
-}
-
-pub fn reservation(at: usize, len: usize, cpu: bool) {
-    static ONLY: OnceLock<bool> = OnceLock::new();
-    if !cpu || !*ONLY.get_or_init(|| crate::switch::on("VICTORY_CPU_RESERVATIONS")) {
-        span(at, len);
+    if p >= end {
         return;
     }
-    let Some(um) = get() else { return; };
-    let mut state = um.state();
-    state.cpu_spans.insert(at, len);
-    cpu_reservation::registered(at, len, true);
-    tracing::info!(start = format_args!("{at:#x}"), bytes = len, "CPU-only physical page reservation does not need a graphics mirror");
+    for (&base, &bytes) in state.cpu_spans.range(p..end) {
+        if base > p {
+            want(p, base - p);
+        }
+        p = p.max(base.saturating_add(bytes));
+    }
+    if p < end {
+        want(p, end - p);
+    }
 }
 
 pub fn span(at: usize, len: usize) {
@@ -848,7 +1001,11 @@ pub fn span(at: usize, len: usize) {
     state.spans.insert(at, len);
     recover(&state, at, len);
     drop(state);
-    tracing::debug!(at = format_args!("{at:#x}"), kb = len >> 10, "unified memory: a stretch of title addresses");
+    tracing::debug!(
+        at = format_args!("{at:#x}"),
+        kb = len >> 10,
+        "unified memory: a stretch of title addresses"
+    );
 }
 
 pub fn span_gone(at: usize) {
@@ -856,93 +1013,58 @@ pub fn span_gone(at: usize) {
         return;
     };
     let mut state = um.state();
-    if let Some(len) = state.cpu_spans.remove(&at) { cpu_reservation::registered(at, len, false); }
+    let mut gone = 0;
+    if let Some(len) = state.cpu_spans.remove(&at) {
+        cpu_reservation::registered(at, len);
+        gone = len;
+    }
     if let Some(len) = state.spans.remove(&at) {
         recover(&state, at, len);
+        gone = gone.max(len);
     }
+    drop(state);
+    lazy::released(at, gone);
+    crate::memory::let_go(at, gone);
 }
 
-pub fn holds(at: usize, len: usize) -> bool {
+pub(crate) fn holds(at: usize, len: usize) -> bool {
     inside(at, len) && marked(&SHOWN, at, len).all(|shown| shown)
 }
 
-pub(crate) fn measure_reads() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_READERS").is_some_and(|v| v == "1"))
-}
-
-type Site = std::panic::Location<'static>;
-static SITES: [std::sync::atomic::AtomicPtr<Site>; 512] = [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; 512];
-static SITE_BYTES: [AtomicU64; 512] = [const { AtomicU64::new(0) }; 512];
-
-pub(crate) fn count_read(from: &'static Site, at: usize, len: usize) {
-    if !measure_reads() { return; }
-    let a = at.max(VRAM_LOW.load(Ordering::Relaxed)).max(SPACE.0);
-    let b = at.saturating_add(len).min(VRAM_HIGH.load(Ordering::Relaxed)).min(SPACE.1);
-    if a >= b { return; }
-    let n = if a / PTE == (b-1) / PTE {
-        if !on_card(a) { return; }
-        b-a
-    } else {
-        let leading = (PTE - a%PTE)%PTE;
-        let trailing = b%PTE;
-        let (lo, hi) = (a+leading, b-trailing);
-        let whole = if lo < hi {
-            pte_words(lo, hi).map(|(i,mask)| (VRAM_PTES[i].load(Ordering::Acquire)&mask).count_ones() as usize * PTE).sum::<usize>()
-        } else { 0 };
-        whole + usize::from(leading != 0 && on_card(a)) * leading + usize::from(trailing != 0 && on_card(b-1)) * trailing
-    };
-    if n == 0 { return; }
-    let addr = std::ptr::from_ref(from).cast_mut();
-    for j in 0..SITES.len() {
-        let i = (((addr as usize) >> 4) + j) % SITES.len();
-        let old = SITES[i].load(Ordering::Acquire);
-        if old == addr || (old.is_null() && SITES[i].compare_exchange(old, addr, Ordering::AcqRel, Ordering::Acquire).is_ok()) {
-            SITE_BYTES[i].fetch_add(n as u64,Ordering::Relaxed);
-            return;
-        }
-    }
-}
-
-fn read_counts(now: u64) {
-    static LAST: AtomicU64 = AtomicU64::new(0);
-    let prev = LAST.load(Ordering::Relaxed);
-    if now < prev+1000 || LAST.compare_exchange(prev,now,Ordering::AcqRel,Ordering::Relaxed).is_err() { return; }
-    let mut callers = String::new();
-    use std::fmt::Write;
-    for (site,n) in SITES.iter().zip(&SITE_BYTES) {
-        let ptr = site.load(Ordering::Acquire);
-        let count = n.swap(0,Ordering::Relaxed);
-        if !ptr.is_null() && count != 0 {
-            let loc = unsafe { &*ptr };
-            let _ = write!(callers," {}:{}={count}",loc.file().rsplit("src/").next().unwrap_or(loc.file()),loc.line());
-        }
-    }
-    tracing::info!(frame=crate::frame::current(),"CPU bytes read from card by caller:{callers}");
-}
-
-pub(crate) fn resident(at: usize,len: usize) -> bool {
+pub(crate) fn resident(at: usize, len: usize) -> bool {
     let end = at.saturating_add(len);
-    len != 0 && at >= VRAM_LOW.load(Ordering::Relaxed) && end <= VRAM_HIGH.load(Ordering::Relaxed)
-        && inside(at,len) && pte_words(at,end).all(|(i,mask)| VRAM_PTES[i].load(Ordering::Acquire)&mask == mask)
+    len != 0
+        && at >= VRAM_LOW.load(Ordering::Relaxed)
+        && end <= VRAM_HIGH.load(Ordering::Relaxed)
+        && inside(at, len)
+        && pte_words(at, end).all(|(i, mask)| VRAM_PTES[i].load(Ordering::Acquire) & mask == mask)
 }
 
 /// Unlike `dedicated_vram`, includes pages shared through another title alias.
 /// A span crossing pools can still be used directly when its whole GPU mirror exists.
 pub(crate) fn touches_card(at: usize, len: usize) -> bool {
     let a = at.max(VRAM_LOW.load(Ordering::Relaxed)).max(SPACE.0);
-    let b = at.saturating_add(len).min(VRAM_HIGH.load(Ordering::Relaxed)).min(SPACE.1);
-    a < b && pte_words(a,b).any(|(i,mask)| VRAM_PTES[i].load(Ordering::Acquire)&mask != 0)
+    let b = at
+        .saturating_add(len)
+        .min(VRAM_HIGH.load(Ordering::Relaxed))
+        .min(SPACE.1);
+    a < b && pte_words(a, b).any(|(i, mask)| VRAM_PTES[i].load(Ordering::Acquire) & mask != 0)
 }
 
+#[cfg(feature = "diagnostics")]
 pub(crate) fn card_pages(at: usize, len: usize) -> usize {
-    if len == 0 || !inside(at, len) { return 0; }
+    if len == 0 || !inside(at, len) {
+        return 0;
+    }
     marked(&CARD, at, len).filter(|&card| card).count()
 }
 
 pub(crate) fn dedicated_vram(at: usize, len: usize) -> bool {
-    let Some(end) = at.checked_add(len) else { return false };
-    if at < VRAM_LOW.load(Ordering::Relaxed) || end > VRAM_HIGH.load(Ordering::Relaxed) || len == 0 {
+    let Some(end) = at.checked_add(len) else {
+        return false;
+    };
+    if at < VRAM_LOW.load(Ordering::Relaxed) || end > VRAM_HIGH.load(Ordering::Relaxed) || len == 0
+    {
         return false;
     }
     inside(at, len) && marked(&CARD, at, len).all(|card| card)
@@ -953,47 +1075,8 @@ pub(crate) fn blind(start: usize, end: usize) -> bool {
     start < end && marked(&SHOWN, start, end - start).any(|shown| shown)
 }
 
-pub fn foreign(at: usize, len: usize) {
-    let Some(um) = get() else {
-        return;
-    };
-    let mut state = um.state();
-    foreign_gone_in(&mut state, at, len);
-    state.foreign.insert(at, len);
-    recover(&state, at, len);
-}
-
-pub fn foreign_gone(at: usize, len: usize) {
-    let Some(um) = get() else {
-        return;
-    };
-    let mut state = um.state();
-    foreign_gone_in(&mut state, at, len);
-    recover(&state, at, len);
-}
-
-fn foreign_gone_in(state: &mut State, at: usize, len: usize) {
-    let end = at + len;
-    let first = state.foreign.range(..=at).next_back().filter(|(base, bytes)| *base + **bytes > at).map(|(base, _)| *base);
-    let hit: Vec<usize> = first.into_iter().chain(state.foreign.range(at + 1..end).map(|(base, _)| *base)).collect();
-    for base in hit {
-        let Some(bytes) = state.foreign.remove(&base) else {
-            continue;
-        };
-        if base < at {
-            state.foreign.insert(base, at - base);
-        }
-        if base + bytes > end {
-            state.foreign.insert(end, base + bytes - end);
-        }
-    }
-}
-
 fn covered(state: &State, start: usize, end: usize) -> bool {
     if start < SPACE.0 || end > SPACE.1 || state.views.is_empty() {
-        return false;
-    }
-    if state.foreign.range(..end).next_back().is_some_and(|(base, bytes)| base + bytes > start) {
         return false;
     }
     let mut at = start;
@@ -1021,12 +1104,6 @@ pub(crate) fn reach(at: u64) -> u64 {
         }
         end = base + len;
     }
-    if state.foreign.range(..=at as usize).next_back().is_some_and(|(base, bytes)| base + bytes > at as usize) {
-        return 0;
-    }
-    if let Some((&first, _)) = state.foreign.range(at as usize..end).next() {
-        end = first;
-    }
     if end as u64 > at { end as u64 } else { 0 }
 }
 
@@ -1038,7 +1115,9 @@ pub fn refuse() {
     REFUSED.store(true, Ordering::Release);
     if !state.refused {
         state.refused = true;
-        tracing::warn!("unified memory: title memory the driver could not back; what is asked for from here on is copied as before");
+        tracing::warn!(
+            "unified memory: title memory the driver could not back; what is asked for from here on is shown to the card as zeros"
+        );
     }
 }
 
@@ -1048,15 +1127,11 @@ pub(crate) fn piece_end(start: u64) -> u64 {
 }
 
 fn mirror(state: &mut State, chunk: usize) -> Option<()> {
-    static ARENA: OnceLock<bool> = OnceLock::new();
-    if *ARENA.get_or_init(|| crate::switch::on("VICTORY_MIRROR_ARENA")) {
-        let first = state.mirrors.last_key_value().map_or(0, |(&n, _)| n + 1);
-        for n in first..=chunk {
-            mirror_piece(state, n)?;
-        }
-        return state.mirrors.contains_key(&chunk).then_some(());
+    let first = state.mirrors.last_key_value().map_or(0, |(&n, _)| n + 1);
+    for n in first..=chunk {
+        mirror_piece(state, n)?;
     }
-    mirror_piece(state, chunk)
+    state.mirrors.contains_key(&chunk).then_some(())
 }
 
 fn mirror_piece(state: &mut State, chunk: usize) -> Option<()> {
@@ -1067,12 +1142,15 @@ fn mirror_piece(state: &mut State, chunk: usize) -> Option<()> {
     let base = SPACE.0 + chunk * STRIDE;
     let bytes = CHUNK.min(SPACE.1 - base);
     let host = crate::host::host()?;
-    let opened = crate::inplace::open(&host.device, crate::inplace::From::Part(base, bytes))
-        .and_then(|heap| crate::inplace::place(&host.device, &heap, 0, bytes as u64).map(|buffer| (heap, buffer)));
+    let opened = crate::inplace::open(&host.device, base, bytes).and_then(|heap| {
+        crate::inplace::place(&host.device, &heap, 0, bytes as u64).map(|buffer| (heap, buffer))
+    });
     match opened {
         Ok((heap, buffer)) => {
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-            crate::host::name(&buffer, || format!("title memory unified {base:#x}+{bytes:#x}"));
+            crate::host::name(&buffer, || {
+                format!("title memory unified {base:#x}+{bytes:#x}")
+            });
             tracing::info!(
                 base = format_args!("{base:#x}"),
                 mb = bytes >> 20,
@@ -1091,7 +1169,7 @@ fn mirror_piece(state: &mut State, chunk: usize) -> Option<()> {
             Some(())
         }
         Err(error) => {
-            tracing::warn!(%error, base = format_args!("{base:#x}"), "unified memory: the title's addresses not opened on the card; copies as before");
+            tracing::warn!(%error, base = format_args!("{base:#x}"), "unified memory: the title's addresses not opened on the card; it is shown zeros there");
             STATS[5].fetch_add(1, Ordering::Relaxed);
             state.refused = true;
             REFUSED.store(true, Ordering::Release);
@@ -1116,19 +1194,23 @@ pub(crate) fn phase_buffer(heap: &ID3D12Heap, steps: u64) -> Option<ID3D12Resour
     let host = crate::host::host()?;
     match crate::inplace::place(&host.device, heap, offset, bytes - offset) {
         Ok(buffer) => {
-            crate::host::name(&buffer, || format!("title memory unified, {steps} steps in"));
+            crate::host::name(&buffer, || {
+                format!("title memory unified, {steps} steps in")
+            });
             state.phases.insert(key, buffer.clone());
             Some(buffer)
         }
         Err(error) => {
-            tracing::warn!(%error, steps, "unified memory: no buffer further into the title's addresses on the card; a copy of the view's bytes as before");
+            tracing::warn!(%error, steps, "unified memory: no buffer further into the title's addresses on the card; the view is refused");
             None
         }
     }
 }
 
 pub(crate) fn placeable(start: u64, len: u64) -> bool {
-    !cpu_ask(start, len, "placed copy range") && !REFUSED.load(Ordering::Acquire) && covers(start, len)
+    !cpu_ask(start, len, "placed copy range")
+        && !REFUSED.load(Ordering::Acquire)
+        && covers(start, len)
 }
 
 fn mirrored(chunk: usize) -> Option<(ID3D12Heap, ID3D12Resource, u64)> {
@@ -1145,7 +1227,9 @@ fn mirrored(chunk: usize) -> Option<(ID3D12Heap, ID3D12Resource, u64)> {
 }
 
 pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
-    if cpu_ask(start, len, "placed buffer") { return None; }
+    if cpu_ask(start, len, "placed buffer") {
+        return None;
+    }
     if !REFUSED.load(Ordering::Acquire) && covers(start, len) {
         let chunk = (start as usize - SPACE.0) / STRIDE;
         let base = SPACE.0 + chunk * STRIDE;
@@ -1155,7 +1239,12 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
             let bias = start - base as u64;
             crate::inplace::counted(window, len);
             STATS[6].fetch_add(1, Ordering::Relaxed);
-            return Some(Placed { buffer, heap, gpu: gpu + bias, bias });
+            return Some(Placed {
+                buffer,
+                heap,
+                gpu: gpu + bias,
+                bias,
+            });
         }
     }
     let um = get()?;
@@ -1175,8 +1264,11 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
                     window,
                     allocation = format_args!("{:p}", info.AllocationBase),
                     region = format_args!("{:p}+{:#x}", info.BaseAddress, info.RegionSize),
-                    kind = format_args!("{:#x}/{:#x}/{:#x}", info.State, info.Type, info.AllocationProtect),
-                    "unified memory: title memory outside the unified stretches; a copy as before"
+                    kind = format_args!(
+                        "{:#x}/{:#x}/{:#x}",
+                        info.State, info.Type, info.AllocationProtect
+                    ),
+                    "unified memory: title memory outside the unified stretches"
                 );
             }
         }
@@ -1188,7 +1280,12 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     if start + len.max(1) > (base + bytes) as u64 {
         let n = STATS[7].fetch_add(1, Ordering::Relaxed) + 1;
         if n <= 32 || n.is_power_of_two() {
-            tracing::info!(start = format_args!("{start:#x}"), len, window, "unified memory: a range longer than the card takes in one piece; a copy as before");
+            tracing::info!(
+                start = format_args!("{start:#x}"),
+                len,
+                window,
+                "unified memory: a range longer than the card takes in one piece"
+            );
         }
         return None;
     }
@@ -1197,242 +1294,33 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     let bias = start - base as u64;
     crate::inplace::counted(window, len);
     STATS[6].fetch_add(1, Ordering::Relaxed);
-    Some(Placed { buffer: buffer.clone(), heap: heap.clone(), gpu: gpu + bias, bias })
+    Some(Placed {
+        buffer: buffer.clone(),
+        heap: heap.clone(),
+        gpu: gpu + bias,
+        bias,
+    })
 }
 
-pub(crate) fn checking() -> usize {
-    static MB: OnceLock<usize> = OnceLock::new();
-    *MB.get_or_init(|| std::env::var("VICTORY_UNIFIED_CHECK").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
-}
-
-const PIECE: usize = 1 << 20;
-static CHECKED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
-
-pub(crate) fn check(host: &crate::host::Host) {
-    let budget = checking() << 20;
-    let Some(um) = get() else {
-        return;
-    };
-    if budget == 0 {
-        return;
-    }
-    static LAST: AtomicU64 = AtomicU64::new(0);
-    static CURSOR: AtomicU64 = AtomicU64::new(0);
-    let now = crate::host::now_ms();
-    if now < LAST.load(Ordering::Relaxed) + 1000 {
-        return;
-    }
-    let mut pieces: Vec<(usize, usize, ID3D12Resource, u64, u32)> = Vec::new();
-    let began;
-    {
-        let mut state = um.state();
-        if state.refused {
-            return;
-        }
-        began = state.seq;
-        let cursor = CURSOR.load(Ordering::Relaxed) as usize;
-        let inside = state.views.range(..cursor).next_back().filter(|(at, view)| **at + view.0 > cursor).map(|(&at, &(len, id))| (cursor, at + len - cursor, id));
-        let views: Vec<(usize, usize, u32)> = inside
-            .into_iter()
-            .chain(state.views.range(cursor..).map(|(&at, &(len, id))| (at, len, id)))
-            .chain(state.views.range(..cursor).map(|(&at, &(len, id))| (at, len.min(cursor - at), id)))
-            .collect();
-        let mut total = 0;
-        let mut next = None;
-        let mut wrapped = false;
-        'views: for (at, len, id) in views {
-            wrapped |= at < cursor;
-            let mut from = at;
-            while from < at + len {
-                let chunk = (from - SPACE.0) / STRIDE;
-                let base = SPACE.0 + chunk * STRIDE;
-                let n = PIECE.min(at + len - from).min(base + CHUNK.min(SPACE.1 - base) - from);
-                if total + n > budget {
-                    next = Some(from);
-                    break 'views;
-                }
-                if mirror(&mut state, chunk).is_none() {
-                    return;
-                }
-                let Some((_, buffer, _)) = state.mirrors.get(&chunk) else {
-                    return;
-                };
-                pieces.push((from, n, buffer.clone(), (from - base) as u64, id));
-                total += n;
-                from += n;
-            }
-        }
-        CURSOR.store(next.unwrap_or(cursor) as u64, Ordering::Relaxed);
-        if wrapped || next.is_none() {
-            CHECKED[4].fetch_add(1, Ordering::Relaxed);
-        }
-    }
-    if pieces.is_empty() {
-        return;
-    }
-    let total: usize = pieces.iter().map(|p| p.1).sum();
-    let mut before = vec![0u8; total];
-    let mut readable = vec![false; pieces.len()];
-    let mut out = 0;
-    for (i, &(at, n, ..)) in pieces.iter().enumerate() {
-        readable[i] = crate::host::read_into(at as *const u8, &mut before[out..out + n]);
-        out += n;
-    }
-    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
-    let desc = D3D12_RESOURCE_DESC {
-        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: total as u64,
-        Height: 1,
-        DepthOrArraySize: 1,
-        MipLevels: 1,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-        ..Default::default()
-    };
-    let mut back: Option<ID3D12Resource> = None;
-    let made = unsafe {
-        host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut back)
-    };
-    let Some(back) = back.filter(|_| made.is_ok()) else {
-        tracing::warn!(mb = total >> 20, "unified memory check: no buffer to read the card's side into");
-        return;
-    };
-    let ran = host.run_own(|list| {
-        let mut out = 0u64;
-        for (_, n, buffer, offset, _) in &pieces {
-            unsafe { list.CopyBufferRegion(&back, out, buffer, *offset, *n as u64) };
-            out += *n as u64;
-        }
-    });
-    if ran.is_none() {
-        tracing::warn!("unified memory check: the card's side could not be read");
-        return;
-    }
-    let mut data = std::ptr::null_mut();
-    if unsafe { back.Map(0, None, Some(&mut data)) }.is_err() || data.is_null() {
-        tracing::warn!("unified memory check: the card's side could not be mapped");
-        return;
-    }
-    let card = unsafe { std::slice::from_raw_parts(data as *const u8, total) };
-    let mut after = vec![0u8; PIECE];
-    let changed: Option<Vec<(usize, usize)>> = {
-        let state = um.state();
-        let all = state.changed.front().is_none_or(|&(seq, ..)| seq <= began + 1) || state.seq == began;
-        all.then(|| state.changed.iter().filter(|&&(seq, ..)| seq > began).map(|&(_, at, len)| (at, len)).collect())
-    };
-    let (mut bytes, mut skipped, mut passing) = (0u64, 0u64, 0u64);
-    let mut flagged: Vec<(usize, u32, ID3D12Resource, u64, Vec<u8>, Vec<u8>)> = Vec::new();
-    let mut out = 0;
-    for (i, (at, n, buffer, offset, id)) in pieces.iter().enumerate() {
-        let (at, n) = (*at, *n);
-        let (was, got) = (&before[out..out + n], &card[out..out + n]);
-        out += n;
-        let moved = changed.as_ref().is_none_or(|c| c.iter().any(|&(a, l)| a < at + n && a + l > at));
-        if !readable[i] || moved || !crate::host::read_into(at as *const u8, &mut after[..n]) {
-            skipped += n as u64;
-            continue;
-        }
-        bytes += n as u64;
-        if was == got {
-            continue;
-        }
-        for page in (0..n).step_by(4096) {
-            let end = (page + 4096).min(n);
-            let (w, g, a) = (&was[page..end], &got[page..end], &after[page..end]);
-            if (0..end - page).any(|k| w[k] == a[k] && g[k] != w[k]) {
-                passing += 1;
-                if flagged.len() < 1024 {
-                    flagged.push((at + page, *id, buffer.clone(), offset + page as u64, w.to_vec(), g.to_vec()));
-                }
-            }
-        }
-    }
-    unsafe { back.Unmap(0, None) };
-    let (mut pages, mut wrong) = (0u64, 0u64);
-    if !flagged.is_empty() {
-        let mut second = vec![0u8; 4096];
-        let mut third = vec![0u8; 4096];
-        let seen: Vec<Option<Vec<u8>>> = flagged
-            .iter()
-            .map(|(at, _, _, _, w, _)| crate::host::read_into(*at as *const u8, &mut second[..w.len()]).then(|| second[..w.len()].to_vec()))
-            .collect();
-        let ran = host.run_own(|list| {
-            for (i, (_, _, buffer, offset, w, _)) in flagged.iter().enumerate() {
-                unsafe { list.CopyBufferRegion(&back, (i * 4096) as u64, buffer, *offset, w.len() as u64) };
-            }
-        });
-        let mut data = std::ptr::null_mut();
-        if ran.is_some() && unsafe { back.Map(0, None, Some(&mut data)) }.is_ok() && !data.is_null() {
-            let card = unsafe { std::slice::from_raw_parts(data as *const u8, flagged.len() * 4096) };
-            let moved: Vec<(usize, usize)> = {
-                let state = um.state();
-                state.changed.iter().filter(|&&(seq, ..)| seq > began).map(|&(_, at, len)| (at, len)).collect()
-            };
-            let mut shown = 0;
-            for (i, (at, id, _, _, w, g)) in flagged.iter().enumerate() {
-                let n = w.len();
-                let Some(c2) = &seen[i] else {
-                    continue;
-                };
-                if moved.iter().any(|&(a, l)| a < at + n && a + l > *at) || !crate::host::read_into(*at as *const u8, &mut third[..n]) {
-                    continue;
-                }
-                let g2 = &card[i * 4096..i * 4096 + n];
-                let stable = |k: usize| g[k] == g2[k] && w[k] == c2[k] && c2[k] == third[k] && g[k] != w[k];
-                let differing = (0..n).filter(|&k| stable(k)).count();
-                if differing == 0 {
-                    continue;
-                }
-                pages += 1;
-                wrong += differing as u64;
-                if shown < 12 {
-                    shown += 1;
-                    let first = (0..n).find(|&k| stable(k)).unwrap_or(0) & !7;
-                    let word = |b: &[u8]| u64::from_le_bytes(b[first..first + 8].try_into().unwrap_or([0; 8]));
-                    tracing::warn!(
-                        at = format_args!("{at:#x}"),
-                        pool = id,
-                        bytes = differing,
-                        offset = first,
-                        title = format_args!("{:#018x}", word(w)),
-                        card = format_args!("{:#018x}", word(g)),
-                        card_zero = g.iter().all(|&b| b == 0),
-                        title_zero = w.iter().all(|&b| b == 0),
-                        "unified memory check: the card does not read what the title has there"
-                    );
-                }
-            }
-            unsafe { back.Unmap(0, None) };
-        }
-    }
-    CHECKED[0].fetch_add(bytes, Ordering::Relaxed);
-    CHECKED[1].fetch_add(skipped, Ordering::Relaxed);
-    CHECKED[2].fetch_add(pages, Ordering::Relaxed);
-    CHECKED[3].fetch_add(wrong, Ordering::Relaxed);
-    CHECKED[5].fetch_add(passing, Ordering::Relaxed);
-    tracing::info!(
-        "unified memory check: {} MB compared now ({} MB left out: remapped or not readable meanwhile), {} pages differ ({} more only while the title wrote them); so far {} MB, {} pages ({} bytes) differ, {} only in passing, {} times round all of it; {} ms",
-        bytes >> 20,
-        skipped >> 20,
-        pages,
-        passing - pages.min(passing),
-        CHECKED[0].load(Ordering::Relaxed) >> 20,
-        CHECKED[2].load(Ordering::Relaxed),
-        CHECKED[3].load(Ordering::Relaxed),
-        CHECKED[5].load(Ordering::Relaxed),
-        CHECKED[4].load(Ordering::Relaxed),
-        crate::host::now_ms() - now
-    );
-    LAST.store(crate::host::now_ms(), Ordering::Relaxed);
+pub(crate) fn panel_counts() -> (u64, u64, u64, u64) {
+    (
+        STATS[0].load(Ordering::Relaxed),
+        STATS[1].load(Ordering::Relaxed),
+        STATS[6].load(Ordering::Relaxed),
+        STATS[7].load(Ordering::Relaxed),
+    )
 }
 
 pub(crate) fn line() -> Option<String> {
     get()?;
-    if measure_reads() { read_counts(crate::host::now_ms()); }
     static LAST: AtomicU64 = AtomicU64::new(0);
     let now = crate::host::now_ms();
     let last = LAST.load(Ordering::Relaxed);
-    if now < last + 10_000 || LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+    if now < last + 10_000
+        || LAST
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
         return None;
     }
     cpu_reservation::report();
@@ -1442,8 +1330,11 @@ pub(crate) fn line() -> Option<String> {
         (state.pools.iter().flatten().count(), state.views.len())
     };
     let [skipped, partial, misses, read] = crate::texture::version_counts();
+    if let Some(line) = lazy::line() {
+        tracing::info!("{line}");
+    }
     Some(format!(
-        "unified memory: {} MB in RAM, {} MB in VRAM in {pools} pools shown at {views} places; {} maps, {} unmaps; on the card {} ({} refused); {} title buffers and windows in place, {} of 64 KiB or more left to copies; {} MiB streamed from VRAM, {} MiB of duplicate texture checks skipped; texture versions: {} MiB skipped, {} MiB read, {partial} partial updates, {misses} audit misses",
+        "unified memory: {} MB in RAM, {} MB in VRAM in {pools} pools shown at {views} places; {} maps, {} unmaps; on the card {} ({} refused); {} title buffers and windows in place, {} of 64 KiB or more left to copies; texture versions: {} MiB skipped, {} MiB read, {partial} partial updates, {misses} audit misses",
         s[0] >> 20,
         s[1] >> 20,
         s[2],
@@ -1452,7 +1343,7 @@ pub(crate) fn line() -> Option<String> {
         s[5],
         s[6],
         s[7],
-        VRAM_READ[0].load(Ordering::Relaxed) >> 20,
-        VRAM_READ[1].load(Ordering::Relaxed) >> 20, skipped >> 20, read >> 20
+        skipped >> 20,
+        read >> 20
     ))
 }

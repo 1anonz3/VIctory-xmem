@@ -11,8 +11,6 @@ No game files in here. Bring your own dump.
 About 44 fps at 1080p (Series X profile, ray tracing off) on the one machine
 tested: Ryzen 9 5950X, 32 GB, RX 9070 XT, Arch, Wine 11.22.
 
-Broken: the main character's face skin (`VICTORY_RECORDS=0` fixes it, slower).
-
 ## Run
 
 ```sh
@@ -38,7 +36,6 @@ Settings go after the mode, or in `run.conf`:
 | `VICTORY_OUTPUT=2560x1440` | Render size |
 | `VICTORY_BVH_BUILDER=1` | Ray tracing |
 | `VICTORY_FSR_4K=performance` | FSR 4 to 4K, after `./setup.sh fsr4` |
-| `SAFE=1` | Without the newer, faster paths |
 | `MUTE=1` | No sound |
 
 ## Patches
