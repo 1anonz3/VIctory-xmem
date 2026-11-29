@@ -492,6 +492,7 @@ fn card_memory(memory: &MemoryProperties) -> Option<u32> {
 }
 
 fn load() -> Option<Um> {
+    crate::port_heap::said();
     let library = unsafe { LoadLibraryA(c"vulkan-1.dll".as_ptr().cast()) };
     if library.is_null() {
         return None;
