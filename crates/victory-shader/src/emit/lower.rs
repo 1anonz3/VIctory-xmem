@@ -102,7 +102,14 @@ pub(super) fn lower_with_exits(
     ray_probe: bool,
     sick: bool,
 ) -> Result<Lowered, ShaderError> {
-    lower_mode(parts, counted_in_threads(parts), exits, pages, ray_probe, sick)
+    lower_mode(
+        parts,
+        counted_in_threads(parts),
+        exits,
+        pages,
+        ray_probe,
+        sick,
+    )
 }
 
 /// Whether the title dispatches the program by a count of threads whose last
@@ -342,6 +349,8 @@ struct Lower<'a> {
     based: HashMap<V, (V, Option<V>)>,
     records_view: Option<V>,
     records_table: Option<V>,
+    records_places: Option<V>,
+    record_slots: HashMap<(usize, V), V>,
     record_loads: HashMap<(usize, V), [V; 4]>,
     record_ranges: HashMap<(usize, V), [V; 4]>,
     root_views: HashMap<(usize, u8, bool), V>,
@@ -2271,6 +2280,8 @@ impl<'a> Lower<'a> {
             based: HashMap::new(),
             records_view: None,
             records_table: None,
+            records_places: None,
+            record_slots: HashMap::new(),
             record_loads: HashMap::new(),
             record_ranges: HashMap::new(),
             root_views: HashMap::new(),
@@ -5807,7 +5818,14 @@ impl<'a> Lower<'a> {
             return self.lane_index();
         }
         self.s.flags |= flags::WAVE_OPS;
-        self.s.op(self.s.entry, "waveGetLaneIndex", Attr::ReadOnly, self.s.t.i32, 111, &[])
+        self.s.op(
+            self.s.entry,
+            "waveGetLaneIndex",
+            Attr::ReadOnly,
+            self.s.t.i32,
+            111,
+            &[],
+        )
     }
 
     fn lane_index(&mut self) -> V {
@@ -5949,7 +5967,9 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let i32t = self.s.t.i32;
         self.s.flags |= flags::WAVE_OPS;
-        let first = self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[x]);
+        let first = self
+            .s
+            .op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[x]);
         let Some(g) = self.active_guard(guard) else {
             return (first, self.s.m.bool(true));
         };
@@ -6588,10 +6608,8 @@ impl<'a> Lower<'a> {
         let image = matches!(inst.fields, Fields::Image { .. });
         let f32s = name.ends_with("_f32");
         let mixed = name.starts_with("v_fma_mix") || name == "v_ldexp_f32";
-        let from = f32s
-            && !name.starts_with("v_cvt_f32_")
-            && !name.starts_with("v_interp_")
-            && !mixed;
+        let from =
+            f32s && !name.starts_with("v_cvt_f32_") && !name.starts_with("v_interp_") && !mixed;
         let to = f32s && !name.starts_with("v_cvt_") && !name.starts_with("v_frexp_exp")
             || name.starts_with("v_cvt_f32_");
         let moved = matches!(name, "v_mov_b32" | "v_cndmask_b32");
@@ -8936,6 +8954,76 @@ impl<'a> Lower<'a> {
         range
     }
 
+    fn records_places_handle(&mut self) -> V {
+        match self.records_places {
+            Some(h) => h,
+            None => {
+                let entry = self.s.entry;
+                let slot = self
+                    .s
+                    .m
+                    .i32(super::shader::records() + 2 * super::shader::RECORDS_CHUNKS + 1);
+                let h = self
+                    .s
+                    .heap_handle_at(entry, slot, false, false, (11, 0), true);
+                self.records_places = Some(h);
+                h
+            }
+        }
+    }
+
+    fn record_slot(&mut self, locator: V) -> V {
+        use super::shader::{RECORD_PLACE_MIX, RECORD_PLACE_SHIFT, RECORD_SLOTS, RECORD_TAG};
+        let key = (self.cur, locator);
+        if let Some(&slot) = self.record_slots.get(&key) {
+            return slot;
+        }
+        let [tag, first, second, _] = self.record_load(locator);
+        let places = self.records_places_handle();
+        let c = self.cur;
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let [ma, mb, mc, md, me, mf] = RECORD_PLACE_MIX.map(|v| k(self, v));
+        let (k15, k16, k4, shift, zero) = (
+            k(self, 15),
+            k(self, 16),
+            k(self, 4),
+            k(self, RECORD_PLACE_SHIFT),
+            k(self, 0),
+        );
+        let x = self.s.m.bin(c, Bin::Mul, first, ma);
+        let t = self.s.m.bin(c, Bin::Mul, second, mb);
+        let x = self.s.m.bin(c, Bin::Xor, x, t);
+        let t = self.s.m.bin(c, Bin::LShr, x, k15);
+        let x = self.s.m.bin(c, Bin::Xor, x, t);
+        let x = self.s.m.bin(c, Bin::Mul, x, mc);
+        let t = self.s.m.bin(c, Bin::LShr, first, k16);
+        let y = self.s.m.bin(c, Bin::Xor, first, t);
+        let y = self.s.m.bin(c, Bin::Mul, y, md);
+        let t = self.s.m.bin(c, Bin::Mul, second, me);
+        let y = self.s.m.bin(c, Bin::Add, y, t);
+        let t = self.s.m.bin(c, Bin::LShr, y, k15);
+        let y = self.s.m.bin(c, Bin::Xor, y, t);
+        let y = self.s.m.bin(c, Bin::Mul, y, mf);
+        let mut slot = zero;
+        for hash in [x, y] {
+            let place = self.s.m.bin(c, Bin::LShr, hash, shift);
+            let at = self.s.m.bin(c, Bin::Shl, place, k4);
+            let [held_first, held_second, held, _] = self.raw_words(places, at);
+            let same = self.s.m.cmp(c, pred::EQ, held_first, first);
+            let found = self.s.m.select(c, same, held, zero);
+            let same = self.s.m.cmp(c, pred::EQ, held_second, second);
+            let found = self.s.m.select(c, same, found, zero);
+            slot = self.s.m.bin(c, Bin::Or, slot, found);
+        }
+        let slots = k(self, RECORD_SLOTS);
+        let slot = self.s.m.bin(c, Bin::And, slot, slots);
+        let expected = k(self, RECORD_TAG);
+        let valid = self.s.m.cmp(c, pred::EQ, tag, expected);
+        let slot = self.s.m.select(c, valid, slot, zero);
+        self.record_slots.insert(key, slot);
+        slot
+    }
+
     fn record_handle(&mut self, locator: V, nonuniform: bool, props: (u32, u32)) -> Result<V, Why> {
         match props.0 & 0xFF {
             11 => {
@@ -8945,15 +9033,7 @@ impl<'a> Lower<'a> {
             13 => Err("a constant buffer view read as one"),
             _ => {
                 let c = self.cur;
-                let [tag, _, _, named] = self.record_load(locator);
-                let (slots, expected, zero) = (
-                    self.s.m.i32(super::shader::RECORD_SLOTS),
-                    self.s.m.i32(super::shader::RECORD_TAG),
-                    self.s.m.i32(0),
-                );
-                let slot = self.s.m.bin(c, Bin::And, named, slots);
-                let valid = self.s.m.cmp(c, pred::EQ, tag, expected);
-                let slot = self.s.m.select(c, valid, slot, zero);
+                let slot = self.record_slot(locator);
                 let twins = super::shader::record_twins();
                 if twins != 0 && props.0 & 0xFF == 10 && props.1 == 0x405 {
                     let plane = self.s.m.i32(twins);
@@ -10782,7 +10862,7 @@ impl<'a> Lower<'a> {
                 let lo = crate::resource::inline(code).ok_or("an inline integer operand")?;
                 let hi = (lo as i32 >> 31) as u32;
                 (self.s.m.i32(lo), self.s.m.i32(hi))
-            },
+            }
             Operand::Const(c @ 240..=248) => {
                 const INLINE_F64: [f64; 9] = [
                     0.5,
@@ -13039,7 +13119,10 @@ impl<'a> Lower<'a> {
                             if x >= 32 { x - 64 } else { x }
                         })
                         .collect();
-                    fields.iter().all(|&f| (-8..=7).contains(&f)).then_some(fields)
+                    fields
+                        .iter()
+                        .all(|&f| (-8..=7).contains(&f))
+                        .then_some(fields)
                 });
                 if let Some(fields) = folded {
                     for (o, f) in os.iter_mut().zip(fields) {

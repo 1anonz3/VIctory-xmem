@@ -2428,7 +2428,7 @@ impl State {
                 }
                 continue;
             }
-            let slot = crate::records::resolve(c, at, &words);
+            let slot = crate::records::resolve(c, &words);
             if slot == 0 {
                 continue;
             }

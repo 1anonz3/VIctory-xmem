@@ -1088,12 +1088,6 @@ pub(crate) fn constant_record(address: u64, size: u32) -> Option<[u32; 2]> {
 }
 
 #[cfg(windows)]
-pub(crate) fn put_record_view(handle: u64, slot: u32) {
-    let at = handle + 12;
-    unsafe { (at as *mut u32).write_unaligned(slot) };
-}
-
-#[cfg(windows)]
 pub(crate) fn canon_heap(count: u32) -> Option<&'static Heap> {
     let desc = HeapDesc {
         kind: VIEWS_KIND,
