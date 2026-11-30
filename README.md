@@ -58,6 +58,7 @@ Settings go after the mode, or in `run.conf`:
 | `VICTORY_PLACED_COPIED=1` | Share GPU-written mips with compatible placed views, including views made after a copy. Off by default |
 | `VICTORY_KEEP_GPU_WRITTEN=1` | Preserve individual GPU-written mips through deferred title uploads. Enabled by `VICTORY_PLACED_COPIED=1` unless explicitly set to `0` |
 | `MUTE=1` | No sound |
+| `LSFGVK_PROFILE=<profile>` | [lsfg-vk](https://lsfg-vk.dev) 2.x frame generation with that profile of its `conf.toml` (`LSFG_PROCESS=<entry>` for lsfg-vk 1.0). Off by default |
 
 The residency log includes the duration of the last pass and the number of
 pages demoted after a CPU access within two seconds of promotion. Use
