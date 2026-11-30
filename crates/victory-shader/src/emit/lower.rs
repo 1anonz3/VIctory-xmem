@@ -251,7 +251,7 @@ impl LowerIndex {
 
 #[cfg(test)]
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
-    lower_with_exits(parts, false, false, false, false)
+    lower_with_exits(parts, false, false, false, false, false)
 }
 
 pub(super) fn lower_with_exits(
@@ -260,6 +260,7 @@ pub(super) fn lower_with_exits(
     pages: bool,
     ray_probe: bool,
     sick: bool,
+    early_depth: bool,
 ) -> Result<Lowered, ShaderError> {
     lower_mode(
         parts,
@@ -268,6 +269,7 @@ pub(super) fn lower_with_exits(
         pages,
         ray_probe,
         sick,
+        early_depth,
     )
 }
 
@@ -298,7 +300,7 @@ fn counted_in_threads(parts: &Parts) -> bool {
 /// bc3cd4b0, which does so for two of the programs by their digests).
 #[cfg(test)]
 pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
-    lower_mode(parts, counted, false, false, false, false)
+    lower_mode(parts, counted, false, false, false, false, false)
 }
 
 fn lower_mode(
@@ -308,6 +310,7 @@ fn lower_mode(
     pages: bool,
     ray_probe: bool,
     sick: bool,
+    early_depth: bool,
 ) -> Result<Lowered, ShaderError> {
     let idx = LowerIndex::build(parts);
     let mut bad = HashMap::new();
@@ -316,6 +319,9 @@ fn lower_mode(
         lower.write_pages = pages;
         lower.ray_probe = ray_probe;
         lower.sick = sick && lower.s.pixel;
+        if early_depth {
+            lower.s.flags |= flags::EARLY_DEPTH_STENCIL;
+        }
         match lower.run(counted, exits) {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(many)) => {

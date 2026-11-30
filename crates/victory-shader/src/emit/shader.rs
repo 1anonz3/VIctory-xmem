@@ -166,6 +166,8 @@ pub const USER_SAMPLER_HEAP_START: u32 = 0x109;
 pub(crate) mod flags {
     pub(crate) const RAW_BUFFERS: u64 = 1 << 4;
     pub(crate) const DOUBLES: u64 = 1 << 2;
+    /// ForceEarlyDepthStencil in the DXIL entry properties.
+    pub(crate) const EARLY_DEPTH_STENCIL: u64 = 1 << 3;
     pub(crate) const STENCIL_REF: u64 = 1 << 11;
     pub(crate) const TYPED_UAV_LOADS: u64 = 1 << 13;
     /// Unordered views in a vertex, geometry or mesh program.
