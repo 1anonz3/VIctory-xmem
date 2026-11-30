@@ -188,7 +188,7 @@ pub fn run(
             .filter(|k| !durable.contains(k.as_str()) && !bad_now.contains(k.as_str()))
             .count();
         anyhow::ensure!(
-            missing == 0 || limit.is_some(),
+            missing <= refused || limit.is_some(),
             "{missing} native pipelines still missing; rerun play to resume"
         );
         println!(
