@@ -109,6 +109,7 @@ pub(crate) extern "system" fn XMemVirtualAlloc(
         }
         protect = PAGE_NOACCESS;
     }
+    let combined = asked & 0x400 != 0;
     let mut kind = kind & !(PAGES_2M | PAGES_64K_BIT);
     if placeholder {
         kind |= MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
@@ -198,11 +199,13 @@ pub(crate) extern "system" fn XMemVirtualAlloc(
         victory_gpu::um::lazy::eager(at as usize, size, true);
     }
     if !at.is_null() && backed {
-        back(
-            at as usize,
-            asked_size.next_multiple_of(4096),
-            asked & 0x400 != 0,
-        );
+        back(at as usize, asked_size.next_multiple_of(4096), combined);
+    }
+    if !at.is_null() && placeholder && combined {
+        COMBINED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(at as usize, size);
     }
     let size = asked_size;
     // (Grand Theft Auto VI asks for its 32-bit heap with kind 0x42000,
@@ -219,6 +222,19 @@ pub(crate) extern "system" fn XMemVirtualAlloc(
 }
 
 static BACKED: Mutex<BTreeMap<usize, (usize, u32)>> = Mutex::new(BTreeMap::new());
+
+/// The title's reservations for physical pages that it asked for as
+/// write-combined: base and bytes.
+static COMBINED: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+
+fn combined_at(at: usize) -> bool {
+    COMBINED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .range(..=at)
+        .next_back()
+        .is_some_and(|(&base, &size)| at - base < size)
+}
 
 fn back(at: usize, size: usize, combined: bool) {
     let Some((id, _)) = victory_gpu::um::pool(size as u64, combined) else {
@@ -503,15 +519,39 @@ struct Section {
     handle: HANDLE,
     um: u32,
     pages: usize,
+    home: Mutex<Home>,
+}
+
+/// Where a section's pool lies: it may still move to the card until its
+/// pages are first mapped or written, since nothing holds an address of it
+/// before that.
+struct Home {
     /// The driver's view of the whole pool.
     window: usize,
+    settled: bool,
 }
 
 impl Section {
     /// Where bytes of `n` pages from page `index` on can be written,
     /// whether or not the pages are mapped anywhere.
     fn window(&self, index: usize, n: usize) -> Option<usize> {
-        (index + n <= self.pages && self.window != 0).then(|| self.window + index * PAGE)
+        let mut home = self.home.lock().unwrap_or_else(|e| e.into_inner());
+        home.settled = true;
+        (index + n <= self.pages && home.window != 0).then(|| home.window + index * PAGE)
+    }
+
+    /// Called before pages of the section are first mapped, at `at`: memory
+    /// the title maps write-combined is the card's own, as its committed
+    /// write-combined memory is (`back`).
+    fn settle(&self, at: usize) {
+        let mut home = self.home.lock().unwrap_or_else(|e| e.into_inner());
+        if std::mem::replace(&mut home.settled, true) || !combined_at(at) {
+            return;
+        }
+        if let Some(window) = victory_gpu::um::pool_to_card(self.um) {
+            home.window = window;
+            victory_gpu::um::lazy::warm_pool(self.um);
+        }
     }
 }
 
@@ -621,7 +661,10 @@ pub(crate) extern "system" fn XMemAllocatePhysicalPages(
         handle,
         um: id,
         pages: n,
-        window,
+        home: Mutex::new(Home {
+            window,
+            settled: false,
+        }),
     });
     let mut table = page_table_mut();
     let first = table.next_page;
@@ -1268,6 +1311,10 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
         if kind & MEM_RELEASE != 0 {
             unback(address as usize);
             victory_gpu::um::span_gone(address as usize);
+            COMBINED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&(address as usize));
         }
         victory_gpu::um::lazy::eager(address as usize, size, false);
         victory_gpu::title_memory_freed(address as usize, size);

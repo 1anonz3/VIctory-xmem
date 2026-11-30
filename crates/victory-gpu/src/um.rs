@@ -665,25 +665,31 @@ impl Um {
     }
 
     fn memory(&self, bytes: u64, combined: bool) -> Option<(u64, usize, bool)> {
-        if combined && let Some((kind, room)) = self.vram {
-            if LIVE_VRAM.load(Ordering::Relaxed).saturating_add(bytes) > room {
-                static LEFT: AtomicU64 = AtomicU64::new(0);
-                let times = LEFT.fetch_add(1, Ordering::Relaxed) + 1;
-                if times.is_power_of_two() {
-                    tracing::info!(
-                        mb = bytes >> 20,
-                        card_mb_for_title = room >> 20,
-                        times,
-                        "unified memory: write-combined title memory left in RAM, the card's room for title memory is taken"
-                    );
-                }
-            } else if let Some((memory, window)) = self.memory_of(bytes, kind) {
-                LIVE_VRAM.fetch_add(bytes, Ordering::Relaxed);
-                return Some((memory, window, true));
-            }
+        if combined && let Some((memory, window)) = self.card_memory(bytes) {
+            return Some((memory, window, true));
         }
         self.memory_of(bytes, self.ram)
             .map(|(memory, window)| (memory, window, false))
+    }
+
+    fn card_memory(&self, bytes: u64) -> Option<(u64, usize)> {
+        let (kind, room) = self.vram?;
+        if LIVE_VRAM.load(Ordering::Relaxed).saturating_add(bytes) > room {
+            static LEFT: AtomicU64 = AtomicU64::new(0);
+            let times = LEFT.fetch_add(1, Ordering::Relaxed) + 1;
+            if times.is_power_of_two() {
+                tracing::info!(
+                    mb = bytes >> 20,
+                    card_mb_for_title = room >> 20,
+                    times,
+                    "unified memory: write-combined title memory left in RAM, the card's room for title memory is taken"
+                );
+            }
+            return None;
+        }
+        let got = self.memory_of(bytes, kind)?;
+        LIVE_VRAM.fetch_add(bytes, Ordering::Relaxed);
+        Some(got)
     }
 
     fn memory_of(&self, bytes: u64, memory_type: u32) -> Option<(u64, usize)> {
@@ -838,6 +844,32 @@ pub fn pool(bytes: u64, combined: bool) -> Option<(u32, usize)> {
     Some((id as u32, window))
 }
 
+pub fn pool_to_card(id: u32) -> Option<usize> {
+    let um = get()?;
+    let mut state = um.state();
+    let pool = state.pools.get_mut(id as usize)?.as_mut()?;
+    if pool.vram || pool.dead || pool.views != 0 {
+        return None;
+    }
+    let bytes = pool.bytes;
+    let (memory, window) = um.card_memory(bytes)?;
+    let old = std::mem::replace(&mut pool.memory, memory);
+    pool.vram = true;
+    drop(state);
+    STATS[0].fetch_sub(bytes, Ordering::Relaxed);
+    STATS[1].fetch_add(bytes, Ordering::Relaxed);
+    let closed = lazy::pool_closing(id as usize);
+    unsafe { (um.free)(um.device, old, std::ptr::null()) };
+    drop(closed);
+    lazy::pool_opened(id as usize, window, bytes);
+    tracing::info!(
+        id,
+        mb = bytes >> 20,
+        "unified memory: a pool of physical pages moved to the card before its first use, the title maps it write-combined"
+    );
+    Some(window)
+}
+
 pub fn pool_gone(id: u32) {
     let Some(um) = get() else {
         return;
@@ -863,7 +895,11 @@ pub fn pool_gone(id: u32) {
 }
 
 pub fn alias(id: u32, offset: u64, len: usize, at: usize) -> bool {
-    map(id, offset, len, at, READ_WRITE)
+    let shown = map(id, offset, len, at, READ_WRITE);
+    if shown {
+        crate::memory::whole(at, len);
+    }
+    shown
 }
 
 fn map(id: u32, offset: u64, len: usize, at: usize, protection: u32) -> bool {

@@ -251,7 +251,7 @@ impl LowerIndex {
 
 #[cfg(test)]
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
-    lower_with_exits(parts, false, false, false, false, false)
+    lower_with_exits(parts, false, false, false, false, false, false, None)
 }
 
 pub(super) fn lower_with_exits(
@@ -261,6 +261,8 @@ pub(super) fn lower_with_exits(
     ray_probe: bool,
     sick: bool,
     early_depth: bool,
+    loop_probe: bool,
+    fault_tag: Option<u32>,
 ) -> Result<Lowered, ShaderError> {
     lower_mode(
         parts,
@@ -270,6 +272,8 @@ pub(super) fn lower_with_exits(
         ray_probe,
         sick,
         early_depth,
+        loop_probe,
+        fault_tag,
     )
 }
 
@@ -300,7 +304,7 @@ fn counted_in_threads(parts: &Parts) -> bool {
 /// bc3cd4b0, which does so for two of the programs by their digests).
 #[cfg(test)]
 pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
-    lower_mode(parts, counted, false, false, false, false, false)
+    lower_mode(parts, counted, false, false, false, false, false, false, None)
 }
 
 fn lower_mode(
@@ -311,6 +315,8 @@ fn lower_mode(
     ray_probe: bool,
     sick: bool,
     early_depth: bool,
+    loop_probe: bool,
+    fault_tag: Option<u32>,
 ) -> Result<Lowered, ShaderError> {
     let idx = LowerIndex::build(parts);
     let mut bad = HashMap::new();
@@ -318,6 +324,8 @@ fn lower_mode(
         let mut lower = Lower::new(parts, &idx, &bad);
         lower.write_pages = pages;
         lower.ray_probe = ray_probe;
+        lower.loop_probe = loop_probe;
+        lower.fault_tag = fault_tag;
         lower.sick = sick && lower.s.pixel;
         if early_depth {
             lower.s.flags |= flags::EARLY_DEPTH_STENCIL;
@@ -686,6 +694,8 @@ struct Lower<'a> {
     shadow_exits: bool,
     write_pages: bool,
     ray_probe: bool,
+    loop_probe: bool,
+    fault_tag: Option<u32>,
     sick: bool,
     sick_marks: HashMap<u8, V>,
 }
@@ -2651,6 +2661,8 @@ impl<'a> Lower<'a> {
             shadow_exits: false,
             write_pages: false,
             ray_probe: false,
+            loop_probe: false,
+            fault_tag: None,
             sick: false,
             sick_marks: HashMap::new(),
         }
@@ -3322,6 +3334,9 @@ impl<'a> Lower<'a> {
 
         self.cur = self.s.entry;
         self.inputs()?;
+        if self.loop_probe {
+            self.loop_probe_count(super::loop_probe::STARTED);
+        }
         if let Some(mesh) = self.s.mesh {
             self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
             self.block[order[0]] = Some(self.cur);
@@ -4656,6 +4671,14 @@ impl<'a> Lower<'a> {
             140,
             &[faults, place, iu, page, iu, iu, iu, mask, align],
         );
+        if self.loop_probe {
+            self.loop_probe_missing(lo, hi);
+        }
+        if let Some(tag) = self.fault_tag {
+            let tag = self.s.m.i32(tag);
+            let slot = self.s.m.bin(self.cur, Bin::LShr, place, k2);
+            self.loop_probe_store_at(super::loop_probe::TAGS, slot, 1, 0, tag);
+        }
         self.end_guarded(noting, &[]);
         let c = self.cur;
         self.page_there = Some(self.s.m.cmp(c, pred::NE, copy, zero));
@@ -18171,12 +18194,114 @@ impl<'a> Lower<'a> {
     /// critical-edge block): the count goes up; the result compares it with
     /// [`LOOP_LIMIT`] by `p` (below: go on; at or above: stop).
     fn count_iteration(&mut self, to: usize, p: u8) -> V {
+        if self.loop_probe {
+            self.loop_probe_capped(to);
+        }
+        if let Some(tag) = self.fault_tag
+            && self
+                .s
+                .root_uavs
+                .iter()
+                .any(|r| r.0 == super::shader::SLOT_FAULTS)
+        {
+            use super::loop_probe::{CAP_SLOTS, CAPS};
+            let (phi, _) = self.counters[&to];
+            let last = self.s.m.i32(self.iteration_limit() - 1);
+            let capped = self.s.m.cmp(self.cur, pred::IUGE, phi, last);
+            let stopping = self.begin_guarded(Some(capped));
+            self.loop_probe_count(CAPS + tag % CAP_SLOTS);
+            let id = self.s.m.i32(tag);
+            self.loop_probe_store(CAPS + CAP_SLOTS + tag % CAP_SLOTS, id);
+            self.end_guarded(stopping, &[]);
+            self.tail[self.cur_ir] = Some(self.cur);
+        }
         let c = self.cur;
         let next = self.count_up(to);
         let limit = self.s.m.i32(self.iteration_limit());
         let over = self.s.m.cmp(c, p, next, limit);
         self.s.m.tag(over, Tag::Counter);
         over
+    }
+
+    pub(super) fn loop_probe_count(&mut self, word: u32) -> V {
+        let storage = self.s.root_uav_handle(super::shader::SLOT_FAULTS);
+        let byte = self.s.m.i32(4 * (super::loop_probe::BASE + word));
+        let add = self.s.m.i32(0);
+        let undef = self.s.m.undef(self.s.t.i32);
+        let one = self.s.m.i32(1);
+        self.s.op(
+            self.cur,
+            "atomicBinOp.i32",
+            Attr::NoUnwind,
+            self.s.t.i32,
+            78,
+            &[storage, add, byte, undef, undef, one],
+        )
+    }
+
+    pub(super) fn loop_probe_store(&mut self, word: u32, value: V) {
+        let storage = self.s.root_uav_handle(super::shader::SLOT_FAULTS);
+        let byte = self.s.m.i32(4 * (super::loop_probe::BASE + word));
+        let undef = self.s.m.undef(self.s.t.i32);
+        let mask = self.s.m.i8(1);
+        let align = self.s.m.i32(4);
+        self.s.op(
+            self.cur,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            self.s.t.void,
+            140,
+            &[
+                storage, byte, undef, value, undef, undef, undef, mask, align,
+            ],
+        );
+    }
+
+    pub(super) fn loop_probe_store_at(&mut self, base: u32, index: V, stride: u32, within: u32, value: V) {
+        let storage = self.s.root_uav_handle(super::shader::SLOT_FAULTS);
+        let c = self.cur;
+        let stride = self.s.m.i32(4 * stride);
+        let start = self.s.m.i32(4 * (super::loop_probe::BASE + base + within));
+        let byte = self.s.m.bin(c, Bin::Mul, index, stride);
+        let byte = self.s.m.bin(c, Bin::Add, byte, start);
+        let undef = self.s.m.undef(self.s.t.i32);
+        let mask = self.s.m.i8(1);
+        let align = self.s.m.i32(4);
+        self.s.op(
+            c,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            self.s.t.void,
+            140,
+            &[
+                storage, byte, undef, value, undef, undef, undef, mask, align,
+            ],
+        );
+    }
+
+    fn loop_probe_missing(&mut self, lo: V, hi: V) {
+        use super::loop_probe::{FIRST, LAST, MISSING};
+        let before = self.loop_probe_count(MISSING);
+        self.loop_probe_store(LAST, lo);
+        self.loop_probe_store(LAST + 1, hi);
+        let zero = self.s.m.i32(0);
+        let first = self.s.m.cmp(self.cur, pred::EQ, before, zero);
+        let elected = self.begin_guarded(Some(first));
+        self.loop_probe_store(FIRST, lo);
+        self.loop_probe_store(FIRST + 1, hi);
+        self.end_guarded(elected, &[]);
+    }
+
+    fn loop_probe_capped(&mut self, to: usize) {
+        use super::loop_probe::{CAPPED, LOOPS};
+        let nth = self.counters.keys().filter(|&&k| k < to).count() as u32;
+        let (phi, _) = self.counters[&to];
+        let last = self.s.m.i32(self.iteration_limit() - 1);
+        let capped = self.s.m.cmp(self.cur, pred::IUGE, phi, last);
+        let stopping = self.begin_guarded(Some(capped));
+        self.loop_probe_count(CAPPED + nth.min(LOOPS - 1));
+        self.end_guarded(stopping, &[]);
+        self.tail[self.cur_ir] = Some(self.cur);
     }
 
     fn count_up(&mut self, to: usize) -> V {

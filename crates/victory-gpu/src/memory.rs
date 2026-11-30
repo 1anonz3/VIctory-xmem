@@ -71,6 +71,8 @@ use std::sync::{Arc, Mutex};
 
 pub(crate) mod card;
 #[cfg(feature = "diagnostics")]
+pub(crate) mod loop_probe;
+#[cfg(feature = "diagnostics")]
 pub(crate) mod ray_probe;
 
 use victory_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY};
@@ -145,11 +147,45 @@ pub(crate) fn let_go(at: usize, len: usize) {
     if len == 0 || !PLACED.load(std::sync::atomic::Ordering::Acquire) {
         return;
     }
+    WHOLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|&(start, _)| start != at as u64);
     LET_GO
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push((at as u64, len as u64));
     LET_GO_PENDING.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Title memory the title committed whole and the driver shows at once
+/// (`um::alias`): in place it is reached by address from the first shader on.
+/// A page first reached through its fault is a lost access, and what the
+/// structure builder stores in one stays lost: its structure keeps the nodes
+/// of whatever was there before, and the programs that walk it go round in
+/// them up to their iteration limit.
+static WHOLE: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+static WHOLE_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn whole(at: usize, len: usize) {
+    if len == 0 || !in_place() {
+        return;
+    }
+    WHOLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((at as u64, len as u64));
+    WHOLE_PENDING.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// The byte of `page` in its stretch's view.
+fn within(page: u64) -> u64 {
+    let at = page * PAGE;
+    if at < STRETCH {
+        at - crate::um::CELL as u64
+    } else {
+        at % STRETCH
+    }
 }
 
 fn stretched(n: usize) -> bool {
@@ -288,7 +324,13 @@ impl Memory {
             "title memory by address: directory".into()
         });
         let fault_words = MEMORY_FAULTS
-            + if victory_shader::emit::ray_probe::enabled() {
+            + if victory_shader::emit::loop_probe::tags() {
+                victory_shader::emit::ray_probe::WORDS
+                    + victory_shader::emit::loop_probe::WORDS
+                    + victory_shader::emit::loop_probe::TAG_WORDS
+            } else if victory_shader::emit::loop_probe::enabled() {
+                victory_shader::emit::ray_probe::WORDS + victory_shader::emit::loop_probe::WORDS
+            } else if victory_shader::emit::ray_probe::enabled() {
                 victory_shader::emit::ray_probe::WORDS
             } else {
                 0
@@ -409,7 +451,9 @@ impl Memory {
         if self.stretch_made[k] {
             return Some(n);
         }
-        let (buffer, offset) = crate::um::mirror_over(k as u64 * STRETCH, STRETCH)?;
+        // (The first stretch starts where unified memory does.)
+        let start = (k as u64 * STRETCH).max(crate::um::CELL as u64);
+        let (buffer, offset) = crate::um::mirror_over(start, STRETCH)?;
         self.stretches.push((n, buffer, offset));
         self.stretch_made[k] = true;
         Some(n)
@@ -417,7 +461,9 @@ impl Memory {
 
     fn direct(&self, page: u64) -> bool {
         let at = page * PAGE;
-        page >= 0x1_0000
+        static LOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        (page >= 0x1_0000
+            || *LOW.get_or_init(|| std::env::var_os("VICTORY_LOW_MEMORY").is_none_or(|v| v != "0")))
             && page < u64::from(MEMORY_PAGES) - 1
             && crate::um::covers(at, PAGE)
             && crate::um::placeable(at, PAGE)
@@ -439,12 +485,41 @@ impl Memory {
         for other in first..first + CELL {
             let empty = unsafe { self.entry(other).read() } == 0;
             if empty && (other == page || self.direct(other)) {
-                fill(self.entry(other), n, other * PAGE % STRETCH);
+                fill(self.entry(other), n, within(other));
                 crate::um::lazy::want((other * PAGE) as usize, PAGE as usize);
                 self.placed += 1;
             }
         }
         PLACED.store(true, std::sync::atomic::Ordering::Release);
+        true
+    }
+
+    /// [`Memory::put_in_place`] of every page of `[at, at + len)`; false if
+    /// a stretch of it has no mirror yet.
+    fn put_whole(&mut self, at: u64, len: u64) -> bool {
+        let end = (at + len).div_ceil(PAGE).min(u64::from(MEMORY_PAGES) - 1);
+        let mut placed = 0;
+        for page in at / PAGE..end {
+            if unsafe { self.entry(page).read() } != 0 || !self.direct(page) {
+                continue;
+            }
+            let Some(n) = self.stretch((page * PAGE / STRETCH) as usize) else {
+                return false;
+            };
+            fill(self.entry(page), n, within(page));
+            placed += 1;
+        }
+        if placed != 0 {
+            crate::um::lazy::want(at as usize, len as usize);
+            self.placed += placed;
+            PLACED.store(true, std::sync::atomic::Ordering::Release);
+            tracing::info!(
+                start = format_args!("{at:#x}"),
+                mb = len >> 20,
+                pages = placed,
+                "title memory by address: memory the title committed whole is in place from the start"
+            );
+        }
         true
     }
 
@@ -912,6 +987,8 @@ impl Memory {
     /// The pages shaders found empty since the last frame.
     fn take_faults(&mut self) {
         let mut pages = Vec::new();
+        #[cfg(feature = "diagnostics")]
+        let mut tagged: Vec<(u64, u32)> = Vec::new();
         for i in 1..MEMORY_FAULTS as usize {
             // SAFETY: inside the faults' mapping; the GPU may be writing,
             // a number missed now is written again next frame.
@@ -922,6 +999,37 @@ impl Memory {
                 pages.push(u64::from(page));
                 // SAFETY: as above.
                 unsafe { at.write_volatile(0) };
+                #[cfg(feature = "diagnostics")]
+                if victory_shader::emit::loop_probe::tags() {
+                    use victory_shader::emit::loop_probe::{BASE, TAGS};
+                    // SAFETY: inside the faults' mapping, which has the tags then.
+                    let tag = unsafe {
+                        self.faults.1.add((BASE + TAGS) as usize + i).read_volatile()
+                    };
+                    tagged.push((u64::from(page), tag));
+                }
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        if victory_shader::emit::loop_probe::tags() {
+            use victory_shader::emit::loop_probe::{BASE, CAP_SLOTS, CAPS};
+            static BEFORE: Mutex<[u32; 64]> = Mutex::new([0; 64]);
+            let mut before = BEFORE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut text = String::new();
+            for slot in 0..CAP_SLOTS as usize {
+                // SAFETY: inside the faults' mapping, which has these words then.
+                let (count, tag) = unsafe {
+                    let at = self.faults.1.add((BASE + CAPS) as usize + slot);
+                    (at.read_volatile(), at.add(CAP_SLOTS as usize).read_volatile())
+                };
+                let more = count.wrapping_sub(before[slot]);
+                if more != 0 {
+                    text += &format!(" {tag:08x}={more}");
+                }
+                before[slot] = count;
+            }
+            if !text.is_empty() {
+                tracing::info!(target: "victory_gpu::trace", frame = self.frame, "loop caps:{text}");
             }
         }
         if pages.is_empty() {
@@ -930,8 +1038,39 @@ impl Memory {
         pages.sort_unstable();
         let mut made = 0;
         let all = faults_all();
+        #[cfg(feature = "diagnostics")]
+        let mut late: Vec<(u64, &'static str)> = Vec::new();
         for &page in &pages {
             let addr = page * PAGE;
+            #[cfg(feature = "diagnostics")]
+            if victory_shader::emit::loop_probe::enabled() || victory_shader::emit::loop_probe::tags() {
+                let kind = if page < 0x1_0000 {
+                    match (
+                        crate::um::covers(addr, PAGE),
+                        crate::um::holds(addr as usize, PAGE as usize),
+                        crate::shadow::in_buffer(addr, PAGE).is_some(),
+                    ) {
+                        (true, true, false) => "low-shown",
+                        (true, true, true) => "low-buffer",
+                        (true, false, _) => "low-hole",
+                        (false, true, _) => "low-unspanned",
+                        (false, false, _) => "low",
+                    }
+                } else if page >= u64::from(MEMORY_PAGES) - 1 {
+                    "top"
+                } else if self.copy_of(page).is_some() {
+                    "there"
+                } else if !crate::um::covers(addr, PAGE) {
+                    "outside"
+                } else if crate::shadow::in_buffer(addr, PAGE).is_some() {
+                    "buffer"
+                } else if self.direct(page) {
+                    "late"
+                } else {
+                    "other"
+                };
+                late.push((page, kind));
+            }
             if crate::um::cpu_ask(addr, PAGE, "shader page-directory fault") {
                 let committed = crate::texture::committed(addr as *const u8, PAGE as usize);
                 crate::um::cpu_ask(
@@ -964,6 +1103,51 @@ impl Memory {
             }
         }
         self.stats.faults += pages.len() as u64;
+        #[cfg(feature = "diagnostics")]
+        if !late.is_empty() {
+            let mut text = String::new();
+            for kind in [
+                "low",
+                "low-shown",
+                "low-buffer",
+                "low-hole",
+                "low-unspanned",
+                "top",
+                "there",
+                "outside",
+                "buffer",
+                "late",
+                "other",
+            ] {
+                let of: Vec<u64> = late.iter().filter(|l| l.1 == kind).map(|l| l.0).collect();
+                if of.is_empty() {
+                    continue;
+                }
+                text += &format!(" {kind}={}", of.len());
+                if kind != "top" {
+                    let mut runs: Vec<(u64, u64)> = Vec::new();
+                    for page in of {
+                        match runs.last_mut() {
+                            Some((first, n)) if *first + *n == page => *n += 1,
+                            _ => runs.push((page, 1)),
+                        }
+                    }
+                    for (first, n) in runs.iter().take(12) {
+                        text += &format!(" {:#x}+{n}", first * PAGE);
+                    }
+                }
+            }
+            let mut by: std::collections::BTreeMap<(u32, &'static str), u32> = Default::default();
+            for &(page, tag) in &tagged {
+                if let Some(l) = late.iter().find(|l| l.0 == page) {
+                    *by.entry((tag, l.1)).or_default() += 1;
+                }
+            }
+            for ((tag, kind), n) in by {
+                text += &format!(" {tag:08x}/{kind}={n}");
+            }
+            tracing::info!(target: "victory_gpu::trace", frame = self.frame, "loop probe faults:{text}");
+        }
         // The first frames that leave pages without a copy: all of them, and
         // which of them hold a packed structure's first bytes or lie in a
         // title buffer (to tell walked structures from stray pointers).
@@ -1264,6 +1448,20 @@ pub(crate) fn ready(
     if LET_GO_PENDING.swap(false, std::sync::atomic::Ordering::AcqRel) {
         let ranges = std::mem::take(&mut *LET_GO.lock().unwrap_or_else(|e| e.into_inner()));
         m.let_go(ranges);
+    }
+    if WHOLE_PENDING.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        let ranges = std::mem::take(&mut *WHOLE.lock().unwrap_or_else(|e| e.into_inner()));
+        let later: Vec<(u64, u64)> = ranges
+            .into_iter()
+            .filter(|&(at, len)| !m.put_whole(at, len))
+            .collect();
+        if !later.is_empty() {
+            WHOLE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend(later);
+            WHOLE_PENDING.store(true, std::sync::atomic::Ordering::Release);
+        }
     }
     let frame = crate::frame::current();
     if m.frame != frame {

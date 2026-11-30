@@ -4099,6 +4099,8 @@ impl State {
     fn after_dispatch(&mut self, list: &HostList, p: &HostPipeline) {
         #[cfg(feature = "diagnostics")]
         crate::memory::ray_probe::after_dispatch(list, p);
+        #[cfg(feature = "diagnostics")]
+        crate::memory::loop_probe::after_dispatch(list, p);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
             && self.ambient(list, p, role)

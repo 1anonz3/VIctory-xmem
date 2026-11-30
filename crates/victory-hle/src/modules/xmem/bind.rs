@@ -46,6 +46,7 @@ fn run(physical: &mut Physical, ops: &[Op], mode: Mode) -> bool {
         }
         return gone;
     };
+    first.section.settle(base);
     match victory_gpu::um::lazy::bind(first.section.um, (first.index * PAGE) as u64, len, base) {
         Some(true) => {}
         _ => return false,

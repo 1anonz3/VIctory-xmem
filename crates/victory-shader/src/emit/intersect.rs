@@ -185,6 +185,13 @@ impl<'a> Lower<'a> {
         if self.ray_probe {
             self.ray_probe_increment(0, None);
         }
+        let probed = if self.loop_probe {
+            let visit = self.loop_probe_count(crate::emit::loop_probe::VISITS);
+            let raw = self.bvh_node_words(at, None, 0, 4);
+            Some((visit, raw))
+        } else {
+            None
+        };
         let head = self.cur;
         let (k4, k6, k7) = (self.s.m.i32(4), self.s.m.i32(6), self.s.m.i32(7));
         let kind = self.s.m.bin(head, Bin::And, pointer, k7);
@@ -227,6 +234,28 @@ impl<'a> Lower<'a> {
                 ],
             );
             results.push((phi, zero));
+        }
+        if let Some((visit, raw)) = probed {
+            use crate::emit::loop_probe::{RING, RING_SLOTS, RING_WORDS};
+            let mask = self.s.m.i32(RING_SLOTS - 1);
+            let slot = self.s.m.bin(self.cur, Bin::And, visit, mask);
+            let lane = self.lane_index();
+            let mut words = vec![lane, visit, pointer, self.as_int(ray.extent)];
+            words.extend(results.iter().map(|r| r.0));
+            words.extend(raw);
+            for (k, w) in words.into_iter().enumerate() {
+                self.loop_probe_store_at(RING, slot, RING_WORDS, k as u32, w);
+            }
+            let mut ray_words = vec![pointer_high.unwrap_or(zero)];
+            for &f in ray.origin.iter().chain(&ray.direction).chain(&ray.inverse) {
+                ray_words.push(self.as_int(f));
+            }
+            if let NodeAt::Memory { low, high, .. } = at {
+                ray_words.extend([low, high]);
+            }
+            for (k, w) in ray_words.into_iter().enumerate() {
+                self.loop_probe_store(crate::emit::loop_probe::NODE + k as u32, w);
+            }
         }
         let results = self.end_guarded(gate, &results);
         for (k, &r) in results.iter().enumerate() {
