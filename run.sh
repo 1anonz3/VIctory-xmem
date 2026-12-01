@@ -41,6 +41,13 @@ if [ -f "$root/run.conf" ]; then
   source "$root/run.conf"
   set +a
 fi
+export VICTORY_MENU_FILE=$(win "$root/local/menu.conf")
+if [ -f "$root/local/menu.conf" ]; then
+  # The in-game menu's settings (VICTORY_MENU=1, F1): plain NAME=value lines only.
+  while IFS= read -r line; do
+    [[ $line =~ ^[A-Za-z0-9_]+=[A-Za-z0-9._-]+$ ]] && export "$line"
+  done < "$root/local/menu.conf"
+fi
 for kv in "$@"; do case "$kv" in *=*) export "$kv";; esac; done
 if [ "${VICTORY_NATIVE_COMPUTE:-}" = 1 ] && [ -z "${VICTORY_NATIVE_COMPUTE_ONLY:-}" ]; then
   export VICTORY_NATIVE_COMPUTE_ONLY=$(win "$root/config/native-compute.txt")
