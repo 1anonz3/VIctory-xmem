@@ -91,7 +91,7 @@ step_tools() {
       echo "install first: ${pc[*]}"
       echo "  Fedora/Nobara:   libdrm-devel libxcb-devel libX11-devel libXrandr-devel libxshmfence-devel wayland-devel wayland-protocols-devel"
       echo "  Debian/Ubuntu:   libdrm-dev libxcb1-dev libx11-dev libx11-xcb-dev libxrandr-dev libxshmfence-dev libwayland-dev wayland-protocols"
-      echo "  Arch:            libdrm libxcb libx11 libxrandr libxshmfence wayland wayland-protocols"
+      echo "  Arch/CachyOS:    libdrm libxcb libx11 libxrandr libxshmfence wayland wayland-protocols"
       exit 1
     fi
   fi
