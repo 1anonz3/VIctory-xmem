@@ -64,6 +64,16 @@ can cover several display presents. Compare at the same save, output size and
 refresh rate. At 60 Hz with one generated frame per rendered frame, the target
 render interval is about 33.3 ms.
 
+With `VICTORY_NATIVE_GRAPHICS=1`, native 0x1c8 pipelines cache variants by
+bound target formats, depth, sample count and topology. The NGG translator
+accepts fixed, directly drawn procedural triangles with a three-vertex,
+one-primitive allocation and literal connectivity (0, 1, 2).
+
+To compare raw SRV load reuse across branches, use `VICTORY_SHADER_OPT=63`
+for the default passes and `VICTORY_SHADER_OPT=191` to add the experimental
+pass. The shader cache keys include this setting. Compare the same capture
+with warm pipelines and check both the resulting image and GPU frame time.
+
 ## Patches
 
 `patches/` holds what changes in Mesa, vkd3d-proton and Wine
