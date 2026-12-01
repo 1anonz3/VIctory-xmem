@@ -51,6 +51,7 @@ Settings go after the mode, or in `run.conf`:
 | `VICTORY_FSR_4K=performance` | FSR 4 to 4K, after `./setup.sh fsr4` |
 | `VICTORY_FIDELITYFX_FRAMEGEN=1` | AMD frame generation (FSR 3.1) on top of `VICTORY_FSR_4K`. An interface the title presents on a plane of its own stays sharp; otherwise it is interpolated with the scene |
 | `VICTORY_UI_PLANE=3840x2160` | Separate 4K HUD plane, including with host FSR |
+| `VICTORY_FSR_HOST=1` | FSR 4 for the title's own upscaling at its own sizes, any profile (Series S: 720p to 1080p), after `./setup.sh fsr4` |
 | `VICTORY_PRESENT_TIMING=1` | Log time spent in Present, successful render presents, SDK-generated frames and DXGI display timestamps where available |
 | `VICTORY_SKIP_BINK=1` | Skip the title's movies that play once (logos, intro); `all` skips the looping menu backgrounds too (they stay dark). Off by default |
 | `VICTORY_WARM=0` | Open the game without preparing pipelines first; they are made at first use |
