@@ -26,7 +26,9 @@ Saves, caches and logs stay in `local/`.
 
 The first `play` prepares every pipeline from your dump before the game opens:
 several minutes and about 6 GiB of cache. If you interrupt it, run `play` again
-and it resumes.
+and it resumes. With `VICTORY_WARM=0` the game opens at once
+instead and each pipeline is made the first time it is drawn: missing
+geometry and stutter at first, less each run as the cache fills.
 
 Settings go after the mode, or in `run.conf`:
 
@@ -48,6 +50,7 @@ Settings go after the mode, or in `run.conf`:
 | `VICTORY_UI_PLANE=3840x2160` | Separate 4K HUD plane, including with host FSR |
 | `VICTORY_PRESENT_TIMING=1` | Log time spent in Present, successful render presents, SDK-generated frames and DXGI display timestamps where available |
 | `VICTORY_SKIP_BINK=1` | Skip the title's movies that play once (logos, intro); `all` skips the looping menu backgrounds too (they stay dark). Off by default |
+| `VICTORY_WARM=0` | Open the game without preparing pipelines first; they are made at first use |
 | `VICTORY_PLACED_COPIED=1` | Share GPU-written mips with compatible placed views, including views made after a copy. Off by default |
 | `VICTORY_KEEP_GPU_WRITTEN=1` | Preserve individual GPU-written mips through deferred title uploads. Enabled by `VICTORY_PLACED_COPIED=1` unless explicitly set to `0` |
 | `MUTE=1` | No sound |
