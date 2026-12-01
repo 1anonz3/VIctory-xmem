@@ -2427,7 +2427,11 @@ impl State {
                     "could not copy the descriptor table at {table:#x}"
                 ));
             }
-            let Some(direct) = table.checked_sub(space).filter(|&at| at < REACH) else {
+            let bytes = u64::from(group.max_dword) * 4 + 32;
+            let Some(direct) = table
+                .checked_sub(space)
+                .filter(|&at| at.checked_add(bytes).is_some_and(|end| end <= REACH))
+            else {
                 // Unplaced descriptor heaps (e.g. console FidelityFX) live in
                 // PortHeap above the GPU's direct 3.5 GiB reach: copy the table
                 // into the reachable aside ring, just like CPU-only reservations.
@@ -2446,8 +2450,8 @@ impl State {
                 );
                 continue;
             };
-            crate::um::lazy::want(table as usize, group.max_dword as usize * 4 + 32);
-            crate::um::heat(table, u64::from(group.max_dword) * 4 + 32);
+            crate::um::lazy::want(table as usize, bytes as usize);
+            crate::um::heat(table, bytes);
             made.push((
                 group.slot,
                 self.scan(list, c, group, table, direct as u32, compute),

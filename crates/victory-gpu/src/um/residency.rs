@@ -70,6 +70,35 @@ const NOT_PLACED: usize = 9;
 const HELD_BACK: usize = 10;
 const FREE_MB: usize = 11;
 const UP_SEEN: usize = 12;
+const QUICK_RETURN: usize = 13;
+const PASS_MICROS: usize = 14;
+const QUICK_MS: u64 = 2_000;
+
+static PRESENT_US: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn adaptive() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_PAGE_ADAPTIVE"))
+}
+
+pub(crate) fn present_interval(interval: Duration) {
+    let us = interval.as_micros() as u64;
+    // Long gaps also include paused or occluded windows.
+    if us < 250_000 {
+        PRESENT_US.fetch_max(us, Ordering::Relaxed);
+    }
+}
+
+fn next_budget(pages: usize, maximum: usize, move_us: u64, interval_us: u64) -> usize {
+    let minimum = RUN.min(maximum);
+    if move_us > 2_000 || move_us > 500 && interval_us > 50_000 {
+        (pages / 2).max(minimum)
+    } else if move_us < 1_000 && (1..=40_000).contains(&interval_us) {
+        (pages + (pages / 8).max(1)).min(maximum)
+    } else {
+        pages
+    }
+}
 
 struct Paged {
     window: usize,
@@ -80,6 +109,7 @@ struct Paged {
     hits: Box<[AtomicU8]>,
     flags: Box<[AtomicU8]>,
     quiet: Box<[AtomicU8]>,
+    promoted: Box<[AtomicU64]>,
     views: Box<[AtomicU32]>,
 }
 
@@ -104,7 +134,7 @@ impl Paged {
 static POOLS: RwLock<Vec<Option<Arc<Paged>>>> = RwLock::new(Vec::new());
 static HEAT: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
 static FORWARD: [AtomicU32; PAGES] = [const { AtomicU32::new(0) }; PAGES];
-static COUNTS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+static COUNTS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static SAMPLING: AtomicBool = AtomicBool::new(false);
 static SEEN: [AtomicU64; 1 << 13] = [const { AtomicU64::new(0) }; 1 << 13];
@@ -137,7 +167,11 @@ pub(super) fn takes(id: usize, bytes: u64) -> bool {
 
 pub(super) fn opened(id: usize, window: usize, bytes: u64, card: bool, combined: bool) {
     let pages = bytes.div_ceil(K64 as u64) as usize;
-    let bytes_of = |n: usize| (0..n).map(|_| AtomicU8::new(0)).collect::<Box<[AtomicU8]>>();
+    let bytes_of = |n: usize| {
+        (0..n)
+            .map(|_| AtomicU8::new(0))
+            .collect::<Box<[AtomicU8]>>()
+    };
     let paged = Arc::new(Paged {
         window,
         bytes,
@@ -149,6 +183,7 @@ pub(super) fn opened(id: usize, window: usize, bytes: u64, card: bool, combined:
             .map(|_| AtomicU8::new(if card { ON_CARD } else { 0 }))
             .collect(),
         quiet: bytes_of(pages),
+        promoted: (0..pages).map(|_| AtomicU64::new(0)).collect(),
         views: (0..pages * VIEWS).map(|_| AtomicU32::new(0)).collect(),
     });
     let mut pools = POOLS.write().unwrap_or_else(|e| e.into_inner());
@@ -270,7 +305,10 @@ pub(crate) fn sampling() -> bool {
 
 pub(crate) fn fresh(key: u64) -> bool {
     let hash = (key ^ ROUND.load(Ordering::Relaxed)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    let (word, bit) = ((hash >> 40) as usize & (SEEN.len() - 1), 1u64 << (hash >> 58));
+    let (word, bit) = (
+        (hash >> 40) as usize & (SEEN.len() - 1),
+        1u64 << (hash >> 58),
+    );
     SEEN[word].load(Ordering::Relaxed) & bit == 0
         && SEEN[word].fetch_or(bit, Ordering::Relaxed) & bit == 0
 }
@@ -413,14 +451,15 @@ fn govern() {
     };
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
     let mut ticks = 0u64;
+    let mut budget = most();
     loop {
         std::thread::sleep(TICK);
         ticks += 1;
-        tick(ticks);
+        tick(ticks, &mut budget);
     }
 }
 
-fn tick(ticks: u64) {
+fn tick(ticks: u64, budget: &mut usize) {
     let pools: Vec<(usize, Arc<Paged>)> = POOLS
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -499,11 +538,15 @@ fn tick(ticks: u64) {
     // leaves out) and the CPU never touched; they go up after the warm ones.
     let mut seen: Vec<Move> = Vec::new();
     let pressed = free < LOW || live > room;
-    let want_seen = ticks.is_multiple_of(WAVE) && !pressed && moves();
+    let pass = ticks.is_multiple_of(wave());
+    let want_seen = pass && !pressed && moves();
     let mut retires = RETIRES;
     for (id, paged) in &pools {
         let combined = paged.combined.load(Ordering::Relaxed);
-        let settled = BUSY_TICKS.load(Ordering::Relaxed).saturating_sub(paged.opened) >= NEVER;
+        let settled = BUSY_TICKS
+            .load(Ordering::Relaxed)
+            .saturating_sub(paged.opened)
+            >= NEVER;
         for index in 0..paged.pages() {
             let flags = paged.flags[index].load(Ordering::Relaxed);
             let age = paged.age[index].load(Ordering::Relaxed);
@@ -529,7 +572,7 @@ fn tick(ticks: u64) {
                 }
                 if want_seen
                     && !combined
-                    && seen.len() < MOST
+                    && seen.len() < *budget
                     && flags & (CROWDED | RETIRED | STRIKES) == 0
                     && paged.quiet[index].load(Ordering::Relaxed) == 0
                     && seen_untouched(paged, index)
@@ -578,20 +621,20 @@ fn tick(ticks: u64) {
             });
         }
     }
-    if !ticks.is_multiple_of(wave()) {
+    if !pass {
         return;
     }
-    let mut budget = most();
+    let mut remaining = *budget;
     let mut plan: Vec<(Vec<(usize, usize, usize)>, bool, usize)> = Vec::new();
-    let mut planned = |moves: Vec<Move>, most: usize, card: bool, what: usize, budget: &mut usize| {
-        let runs = runs(moves, most.min(*budget));
-        let pages: usize = runs.iter().map(|run| run.2).sum();
-        *budget = budget.saturating_sub(pages);
-        plan.push((runs, card, what));
-        pages as u64
-    };
+    let mut planned =
+        |moves: Vec<Move>, most: usize, card: bool, what: usize, budget: &mut usize| {
+            let runs = runs(moves, most.min(*budget));
+            let pages: usize = runs.iter().map(|run| run.2).sum();
+            *budget = budget.saturating_sub(pages);
+            plan.push((runs, card, what));
+            pages as u64
+        };
     let mut freed = 0;
-    let struck: Vec<(usize, usize)> = reached.iter().map(|m| (m.id, m.index)).collect();
     if !reached.is_empty() {
         let most = reached.len();
         let mut all = usize::MAX;
@@ -601,7 +644,13 @@ fn tick(ticks: u64) {
         let need = LOW.saturating_sub(free).max(live.saturating_sub(room));
         let most = (need.div_ceil(K64 as u64) as usize).max(RUN);
         cold.append(&mut on_card);
-        freed += planned(std::mem::take(&mut cold), most, false, DOWN_ROOM, &mut budget) * K64 as u64;
+        freed += planned(
+            std::mem::take(&mut cold),
+            most,
+            false,
+            DOWN_ROOM,
+            &mut remaining,
+        ) * K64 as u64;
     }
     count(WAITING, up.len() as u64);
     if !pressed && moves() {
@@ -610,17 +659,26 @@ fn tick(ticks: u64) {
             .saturating_sub(live)
             .min((free + freed).saturating_sub(RESERVE));
         let mut most = (space / K64 as u64) as usize;
-        let lacking = up.len().min(budget).saturating_sub(most);
+        let lacking = up.len().min(remaining).saturating_sub(most);
         if lacking != 0 {
-            most += planned(std::mem::take(&mut cold), lacking, false, DOWN_COLD, &mut budget) as usize;
+            most += planned(
+                std::mem::take(&mut cold),
+                lacking,
+                false,
+                DOWN_COLD,
+                &mut remaining,
+            ) as usize;
         }
         COUNTS[HELD_BACK].store(up.len().saturating_sub(most) as u64, Ordering::Relaxed);
-        let warm = planned(up, most, true, UP, &mut budget) as usize;
+        let warm = planned(up, most, true, UP, &mut remaining) as usize;
         let left = most.saturating_sub(warm);
-        if !seen.is_empty() && left != 0 && budget != 0 {
-            planned(seen, left, true, UP_SEEN, &mut budget);
+        if !seen.is_empty() && left != 0 && remaining != 0 {
+            planned(seen, left, true, UP_SEEN, &mut remaining);
         }
     }
+    let started = Instant::now();
+    let moving_before = COUNTS[MOVE_MICROS].load(Ordering::Relaxed);
+    let quick_before = COUNTS[QUICK_RETURN].load(Ordering::Relaxed);
     for (runs, card, _) in &plan {
         for &(id, first, n) in runs {
             let Some(paged) = by_id(id) else {
@@ -645,6 +703,7 @@ fn tick(ticks: u64) {
         }
     }
     let mut moved = 0u64;
+    let pass_ms = crate::host::now_ms() + 1;
     let moving = lazy::moving();
     for (runs, card, what) in plan {
         for (id, first, n) in runs {
@@ -656,20 +715,26 @@ fn tick(ticks: u64) {
             }
             moved += n as u64;
             count(what, n as u64);
+            for index in first..first + n {
+                if card {
+                    paged.promoted[index].store(pass_ms, Ordering::Relaxed);
+                } else {
+                    returned(paged, index, pass_ms, what == DOWN_TOUCHED);
+                    if what == DOWN_TOUCHED {
+                        strike(paged, index);
+                    }
+                }
+            }
             if card && !paged.combined.load(Ordering::Relaxed) {
                 for index in first..first + n {
                     paged.flags[index].fetch_and(!RETIRED, Ordering::AcqRel);
                     if touched_by_processor(paged, index) && place(paged, index, 1, false, true) {
                         count(DOWN_TOUCHED, 1);
+                        returned(paged, index, pass_ms, true);
                         strike(paged, index);
                     }
                 }
             }
-        }
-    }
-    for (id, index) in struck {
-        if let Some(paged) = by_id(id) {
-            strike(paged, index);
         }
     }
     // Every placement of the pass is told and every view it retired is
@@ -681,6 +746,44 @@ fn tick(ticks: u64) {
     drop(moving);
     if moved != 0 {
         kick();
+    }
+    let pass_us = started.elapsed().as_micros() as u64;
+    COUNTS[PASS_MICROS].store(pass_us, Ordering::Relaxed);
+    let move_us = COUNTS[MOVE_MICROS].load(Ordering::Relaxed) - moving_before;
+    let quick_returns = COUNTS[QUICK_RETURN].load(Ordering::Relaxed) - quick_before;
+    let interval_us = PRESENT_US.swap(0, Ordering::Relaxed);
+    tracing::debug!(
+        moved,
+        pass_us,
+        move_us,
+        quick_returns,
+        interval_us,
+        pages = *budget,
+        "page residency pass"
+    );
+    if adaptive() {
+        *budget = next_budget(*budget, most(), move_us, interval_us);
+    }
+}
+
+fn returned(paged: &Paged, index: usize, now_ms: u64, touched: bool) {
+    let at = paged.promoted[index].swap(0, Ordering::Relaxed);
+    if touched && at != 0 && now_ms - at <= QUICK_MS {
+        count(QUICK_RETURN, 1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limits_expensive_passes_and_recovers_gradually() {
+        assert_eq!(next_budget(512, 512, 600, 55_000), 256);
+        assert_eq!(next_budget(16, 512, 3_000, 20_000), RUN);
+        assert_eq!(next_budget(256, 512, 500, 33_000), 288);
+        assert_eq!(next_budget(512, 512, 500, 33_000), 512);
+        assert_eq!(next_budget(256, 512, 500, 0), 256);
     }
 }
 
@@ -753,7 +856,7 @@ pub(super) fn line() -> Option<String> {
         }
     }
     Some(format!(
-        "page residency: {} MB of {} MB of paged title memory on the card, card room for the title {} MB, {} MB of the card free; since the start {} pages moved up ({} of them seen by the card, never touched by the CPU), {} down cold, {} down for room, {} down when the processor touched them, {} taken from the processor to watch, {} touched while watched or up, {} not moved by the driver, {:.1} s moving; {} pages wait for room; pools (MB on the card/read by the card lately/touched by the processor/all):{text}",
+        "page residency: {} MB of {} MB of paged title memory on the card, card room for the title {} MB, {} MB of the card free; since the start {} pages moved up ({} of them seen by the card, never touched by the CPU), {} down cold, {} down for room, {} down when the processor touched them ({} within two seconds of promotion), {} taken from the processor to watch, {} touched while watched or up, {} not moved by the driver, {:.1} s moving; last pass {} us; {} pages wait for room; pools (MB on the card/read by the card lately/touched by the processor/all):{text}",
         card * K64 >> 20,
         pages * K64 >> 20,
         get().and_then(|um| um.vram).map_or(0, |v| v.1 >> 20),
@@ -763,10 +866,12 @@ pub(super) fn line() -> Option<String> {
         n[DOWN_COLD],
         n[DOWN_ROOM],
         n[DOWN_TOUCHED],
+        n[QUICK_RETURN],
         n[RETIRINGS],
         n[STRUCK],
         n[NOT_PLACED],
         n[MOVE_MICROS] as f64 / 1e6,
+        n[PASS_MICROS],
         n[HELD_BACK],
     ))
 }

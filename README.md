@@ -39,11 +39,30 @@ Settings go after the mode, or in `run.conf`:
 | `VICTORY_BVH_BUILDER=0` | No ray tracing |
 | `VICTORY_BVH_HARDWARE=0` | Ray tracing without the card's own node test |
 | `VICTORY_PAGES=0` | Title memory stays where it starts, RAM or card |
+| `VICTORY_PAGE_PASS_MS`, `VICTORY_PAGE_MOVE_MB` | Paging interval and pass budget, default 400 ms and 32 MiB |
+| `VICTORY_PAGE_ADAPTIVE=1` | Adjust the discretionary page budget using migration time and render-thread present intervals |
+| `VICTORY_PAGE_SAMPLE=1`, `VICTORY_LOOP_PROBE=<shader hash prefix>` | Sample pages visited by a selected BVH traversal shader in a diagnostics build |
+| `VICTORY_POOL_MOVE=1` | Drain occupied texture blocks under VRAM pressure |
 | `VICTORY_FSR_4K=performance` | FSR 4 to 4K, after `./setup.sh fsr4` |
 | `VICTORY_FIDELITYFX_FRAMEGEN=1` | AMD frame generation (FSR 3.1) on top of `VICTORY_FSR_4K`. An interface the title presents on a plane of its own stays sharp; otherwise it is interpolated with the scene |
+| `VICTORY_UI_PLANE=3840x2160` | Separate 4K HUD plane, including with host FSR |
+| `VICTORY_PRESENT_TIMING=1` | Log time spent in Present, successful render presents, SDK-generated frames and DXGI display timestamps where available |
 | `VICTORY_SKIP_BINK=1` | Skip the title's movies that play once (logos, intro); `all` skips the looping menu backgrounds too (they stay dark). Off by default |
-| `VICTORY_PLACED_COPIED=1` | A GPU copy into a texture also goes into the views the title placed over it before (baked prints, tattoos, make-up). Off by default |
+| `VICTORY_PLACED_COPIED=1` | Share GPU-written mips with compatible placed views, including views made after a copy. Off by default |
+| `VICTORY_KEEP_GPU_WRITTEN=1` | Preserve individual GPU-written mips through deferred title uploads. Enabled by `VICTORY_PLACED_COPIED=1` unless explicitly set to `0` |
 | `MUTE=1` | No sound |
+
+The residency log includes the duration of the last pass and the number of
+pages demoted after a CPU access within two seconds of promotion. Use
+`VICTORY_RT_STAMPS=1` in a diagnostics build to compare GPU dispatch timings
+between runs. The BVH page samples locate shader accesses and report residency
+at readback time. Compare runs with fixed paging settings to measure benefit.
+
+Present timing reports successful render-thread calls and the SDK's generated
+count for the current generator. DXGI timestamps are optional and one sample
+can cover several display presents. Compare at the same save, output size and
+refresh rate. At 60 Hz with one generated frame per rendered frame, the target
+render interval is about 33.3 ms.
 
 ## Patches
 
