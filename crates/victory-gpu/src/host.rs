@@ -6803,6 +6803,9 @@ fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
             if whole {
                 crate::um::VRAM_READ.fetch_add(len as u64, Ordering::Relaxed);
             }
+            // The pages read go down to the PC's memory, where the next
+            // read is a hundred times faster.
+            crate::um::residency::read_through(src as usize, len);
             return whole;
         }
         return unsafe { crate::safecopy::copy(dst, src, len) };
