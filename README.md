@@ -15,7 +15,7 @@ tested: Ryzen 9 5950X, 32 GB, RX 9070 XT, Arch, Wine 11.22.
 
 ```sh
 ./setup.sh
-echo 'GAME=/path/to/your/dump' > run.conf
+# The first run asks for your game folder and writes run.conf (or write GAME=/path/to/your/dump in it)
 ./run.sh shaders
 ./run.sh play
 ```
