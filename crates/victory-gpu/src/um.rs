@@ -1816,7 +1816,7 @@ pub(crate) fn line() -> Option<String> {
         tracing::info!("{line}");
     }
     Some(format!(
-        "unified memory: {} MB in RAM, {} MB in VRAM in {pools} pools shown at {views} places; {} maps, {} unmaps; on the card {} ({} refused); {} title buffers and windows in place, {} of 64 KiB or more left to copies; {} MiB streamed from VRAM; texture versions: {} MiB skipped, {} MiB read, {partial} partial updates, {misses} audit misses",
+        "unified memory: {} MB in RAM, {} MB in VRAM in {pools} pools shown at {views} places; {} maps, {} unmaps; on the card {} ({} refused); {} title buffers and windows in place, {} of 64 KiB or more left to copies; {} MiB streamed from VRAM, {} MiB copied back by the card ({:.1} s); texture versions: {} MiB skipped, {} MiB read, {partial} partial updates, {misses} audit misses",
         s[0] >> 20,
         s[1] >> 20,
         s[2],
@@ -1826,6 +1826,8 @@ pub(crate) fn line() -> Option<String> {
         s[6],
         s[7],
         VRAM_READ.load(Ordering::Relaxed) >> 20,
+        crate::pull::PULLED[0].load(Ordering::Relaxed) >> 20,
+        crate::pull::PULLED[1].load(Ordering::Relaxed) as f64 / 1e6,
         skipped >> 20,
         read >> 20
     ))
