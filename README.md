@@ -74,6 +74,36 @@ for the default passes and `VICTORY_SHADER_OPT=191` to add the experimental
 pass. The shader cache keys include this setting. Compare the same capture
 with warm pipelines and check both the resulting image and GPU frame time.
 
+### Compare an Xbox frame with a Victory recording
+
+The diagnostics build can compare the images in a completed `VICTORY_RECORD`
+capture with SDR PNGs from the console. Match the game build, scene, camera,
+output dimensions, SDR color space and frame order before comparing. For one
+present, pass one opaque 8-bit RGB PNG. For a sequence captured with
+`VICTORY_RECORD_FRAMES=N`, pass a directory containing `frame-1.png` through
+`frame-N.png`, one Xbox reference per recorded present.
+
+```sh
+victory replay compare-xbox capture-1 xbox-frames --out comparison
+```
+
+Open `comparison/index.html` to see the Xbox reference, recorded Victory
+image and difference mask for each present. By default any RGB difference
+counts. `--threshold 3` highlights a pixel when any channel differs by more
+than three 8-bit values. The report directory must be new.
+
+The replay traces up to six regional peak differences per frame. Click an
+image for coordinates, or select exact output pixels on a new run with
+`--pixel 640,360 --pixel 900,500`. The table shows the last observed change
+at each probe. The command log records list and command indices, pipeline
+names where available, and raw texel values before and after each change.
+These probes observe the presented texture. A final copy can lead back to an
+intermediate texture through the ordinary `replay --pixel` tool. Writes of
+identical values have no observable change. Each traced present reports
+whether its replay reproduced the recorded RGB image. Image comparison also
+works when GPU replay is unavailable. The comparison uses the capture and
+reference PNGs independently of a game installation.
+
 ## Patches
 
 `patches/` holds what changes in Mesa, vkd3d-proton and Wine
