@@ -4,7 +4,7 @@
 A patched RADV maps the title's memory straight into the GPU, the way the
 console shares it, so nothing is copied back and forth every frame.
 
-No game files in here. Bring your own dump.
+This repository contains source code only. See the notice under [Run](#run).
 
 ## Status (2026-11-27)
 
@@ -12,6 +12,12 @@ About 44 fps at 1080p (Series X profile, ray tracing off) on the one machine
 tested: Ryzen 9 5950X, 32 GB, RX 9070 XT, Arch, Wine 11.22.
 
 ## Run
+
+> **Before you start.** By following these steps you agree to use only copies of
+> the program that you obtained lawfully, and you confirm that you own or are
+> otherwise authorised to use the copy you point this build at. The project does
+> not help you obtain it and does not support unlawfully obtained copies. If
+> that is not the case, do not continue.
 
 ```sh
 ./setup.sh
@@ -49,6 +55,16 @@ Settings go after the mode, or in `run.conf`:
 (`<name>.<submodule>.patch`: in a submodule of it). Edit under
 `deps/<name>`, rebuild with `./setup.sh <name>`, save with
 `tools/patch.sh <name>`.
+
+## Repacks and third-party distributions
+
+This project does not collaborate with, endorse or support groups that
+repackage it with proprietary code, assets, keys or cracks. A package that
+bundles any of those is not this project, and problems caused by one are out of
+scope. Do not ask for, link to or distribute such packages here.
+
+If you share a build, share this repository's source and let each user supply
+their own copy. Do not put proprietary files in a release archive.
 
 ## Credits
 
