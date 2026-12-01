@@ -40,6 +40,11 @@
 
 use crate::frame_rate::Patched;
 
+#[cfg(any(windows, test))]
+mod ui_plane;
+#[cfg(any(windows, test))]
+mod viewbox;
+
 /// Sizes the title has a display mode for (its own list, +0x615c0c0).
 pub(crate) const MODES: [(u32, u32); 5] = [
     (1280, 720),
@@ -178,6 +183,25 @@ fn output_patches(w: u32, h: u32) -> impl Iterator<Item = (&'static Site, Vec<u8
         .chain(((w, h) != (3840, 2160)).then(|| (&POOL_CHECK, pool_check_code())))
 }
 
+/// The interface plane's patches, when the switches ask for it and the size
+/// has a code: the scene stays at `w x h`, the interface goes to 3840x2160.
+fn ui_plane_patches(w: u32, h: u32) -> Option<Vec<(&'static Site, Vec<u8>)>> {
+    if !ui_plane::requested(
+        (w, h),
+        std::env::var_os("VICTORY_UI_PLANE").as_deref(),
+        std::env::var_os("VICTORY_UI_PLANE_720").as_deref(),
+        std::env::var_os("VICTORY_PLANES").as_deref(),
+    ) {
+        return None;
+    }
+    let code = ui_plane::output_code(w, h)?;
+    Some(vec![
+        (&POOL_CHECK, pool_check_code()),
+        (&ui_plane::POOL, ui_plane::SPLIT_POOL.to_vec()),
+        (&OUTPUT, code),
+    ])
+}
+
 /// Applies the output patches to a prepared image before it is mapped.
 pub fn prepare_output(image: &mut crate::PreparedImage, w: u32, h: u32) -> anyhow::Result<()> {
     use anyhow::Context as _;
@@ -186,7 +210,13 @@ pub fn prepare_output(image: &mut crate::PreparedImage, w: u32, h: u32) -> anyho
         MODES.contains(&(w, h)),
         "Unsupported title output size {w}x{h}"
     );
-    for (site, code) in output_patches(w, h) {
+    // The FSR path takes this one instead of `apply_asked`; the interface
+    // plane has to come with it, or the HUD keeps its 4K proportions.
+    let patches: Vec<(&'static Site, Vec<u8>)> = match ui_plane_patches(w, h) {
+        Some(ui) => ui,
+        None => output_patches(w, h).collect(),
+    };
+    for (site, code) in patches {
         let start = image
             .info
             .rva_to_file_offset(site.at as u32)
@@ -326,7 +356,7 @@ pub(crate) unsafe fn matches(base: usize, size: usize, site: &Site) -> Patched {
 #[cfg(windows)]
 pub(crate) unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patched {
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Memory::{VirtualProtect, PAGE_EXECUTE_READWRITE};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     if code.len() > site.bytes.len() {
         return Patched::Failed("replacement longer than the bytes compared");
@@ -361,7 +391,38 @@ pub(crate) unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -
 pub unsafe fn apply_asked(base: usize, size: usize) {
     let mut asked: Vec<(&Site, Vec<u8>, String)> = Vec::new();
     if let Some((w, h)) = asked_output() {
-        asked.extend(output_patches(w, h).map(|(site, code)| (site, code, format!("{w}x{h}"))));
+        // (`VICTORY_UI_PLANE`, on at 1920x1080 unless 0; 1280x720 with
+        // `VICTORY_UI_PLANE=1` or `VICTORY_UI_PLANE_720=1`) The interface on
+        // its own 3840x2160 plane over the scene, as Series S draws it, so the
+        // HUD keeps its 4K proportions instead of growing with fewer lines.
+        let split_code = ui_plane::requested(
+            (w, h),
+            std::env::var_os("VICTORY_UI_PLANE").as_deref(),
+            std::env::var_os("VICTORY_UI_PLANE_720").as_deref(),
+            std::env::var_os("VICTORY_PLANES").as_deref(),
+        )
+        .then(|| ui_plane::output_code(w, h))
+        .flatten()
+        .filter(|_| unsafe {
+            [&OUTPUT, &POOL_CHECK, &ui_plane::POOL]
+                .iter()
+                .all(|site| matches(base, size, site) == Patched::Done)
+        });
+        if let Some(code) = split_code {
+            let value = format!("{w}x{h} scene, 3840x2160 interface");
+            asked.push((&POOL_CHECK, pool_check_code(), value.clone()));
+            asked.push((
+                &ui_plane::POOL,
+                ui_plane::SPLIT_POOL.to_vec(),
+                value.clone(),
+            ));
+            asked.push((&OUTPUT, code, value));
+        } else {
+            asked.extend(output_patches(w, h).map(|(site, code)| (site, code, format!("{w}x{h}"))));
+            if viewbox::requested((w, h), std::env::var_os("VICTORY_UI_VIEWBOX").as_deref()) {
+                asked.push((&viewbox::SITE, viewbox::FITTED.to_vec(), format!("{w}x{h}")));
+            }
+        }
     }
     if let Some(s) = asked_render_scale() {
         asked.push((&OWN_SCALE, own_scale_code(s), format!("{s}")));
@@ -498,7 +559,7 @@ mod tests {
     #[test]
     fn a_site_is_written_only_over_its_bytes() {
         use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, VirtualAlloc, VirtualFree,
+            VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ,
         };
         // SAFETY: fresh memory of our own, read-only to code as the image's is.
         unsafe {
