@@ -21,6 +21,11 @@ const WAVE: u64 = 2;
 /// [`WAVE`]. 128 pages a pass, one pass a second, moved 8 MiB/s against the
 /// 4 GB of the card the title may hold: minutes to follow a scene cut.
 const MOST: usize = 512;
+/// Pages that go down in a wave for a touch of the title's or a read of ours
+/// ([`read_through`]): a wave holds `lazy::moving` while its pages move (36
+/// to 150 us each in run play-1201), and the title's first touches of its
+/// pages wait for it.
+const DOWN_MOST: usize = 512;
 
 /// Ticks between passes that move pages: `VICTORY_PAGE_PASS_MS` (rounded to
 /// whole ticks, 200 ms to 5 s), else [`WAVE`].
@@ -384,20 +389,35 @@ pub(super) fn touched(at: usize) {
     strike(&paged, index);
 }
 
+/// Our own reads of title memory (texture refreshes, copies of buffers, by
+/// title address): each page of the card's that they read goes down at the
+/// next wave, and stays down a while ([`strike`]), as a page the title
+/// touched does. The processor reads the card's memory at about 100 MB/s at
+/// best, the PC's at over 10 GB/s (`crate::safecopy::calibrate`): run
+/// play-1201 read 13.4 GB of title memory on the card in eight minutes, and
+/// its frames whose texture refreshes read 50-140 MB took one to three
+/// seconds.
+/// Pools the title maps write-combined too: the title does not read them,
+/// we do.
 pub(crate) fn read_through(at: usize, len: usize) {
-    if len < READ || !ACTIVE.load(Ordering::Relaxed) {
+    if len < READ || !ACTIVE.load(Ordering::Relaxed) || at >= SPACE.1 {
         return;
     }
-    let Some((id, index)) = forward(at >> 16) else {
-        return;
-    };
-    let Some(paged) = pool(id).filter(|p| index < p.pages()) else {
-        return;
-    };
-    if !paged.combined.load(Ordering::Relaxed)
-        && paged.flags[index].load(Ordering::Relaxed) & (ON_CARD | TOUCHED) == ON_CARD
-    {
-        paged.flags[index].fetch_or(TOUCHED, Ordering::AcqRel);
+    let end = at.saturating_add(len).min(SPACE.1);
+    let mut held: Option<(usize, Arc<Paged>)> = None;
+    for page in at >> 16..end.div_ceil(K64) {
+        let Some((id, index)) = forward(page) else {
+            continue;
+        };
+        if held.as_ref().is_none_or(|(of, _)| *of != id) {
+            held = pool(id).map(|paged| (id, paged));
+        }
+        let Some((_, paged)) = held.as_ref().filter(|(_, p)| index < p.pages()) else {
+            continue;
+        };
+        if paged.flags[index].load(Ordering::Relaxed) & (ON_CARD | TOUCHED) == ON_CARD {
+            paged.flags[index].fetch_or(TOUCHED, Ordering::AcqRel);
+        }
     }
 }
 
@@ -539,7 +559,7 @@ fn tick(ticks: u64, budget: &mut usize) {
     let mut seen: Vec<Move> = Vec::new();
     let pressed = free < LOW || live > room;
     let pass = ticks.is_multiple_of(wave());
-    let want_seen = pass && !pressed && moves();
+    let want_seen = pass && !pressed && moves() && seen_moves();
     let mut retires = RETIRES;
     for (id, paged) in &pools {
         let combined = paged.combined.load(Ordering::Relaxed);
@@ -556,7 +576,8 @@ fn tick(ticks: u64, budget: &mut usize) {
                     index,
                     weight: age,
                 };
-                if !combined && (flags & TOUCHED != 0 || touched_by_processor(paged, index)) {
+                // (In a write-combined pool only our reads say TOUCHED.)
+                if flags & TOUCHED != 0 || (!combined && touched_by_processor(paged, index)) {
                     reached.push(m);
                 } else if age >= COLD && age != u8::MAX || age == u8::MAX && settled {
                     cold.push(m);
@@ -613,6 +634,14 @@ fn tick(ticks: u64, budget: &mut usize) {
                     }
                     continue;
                 }
+            } else {
+                // A page of a write-combined pool our reads brought down
+                // waits out its strikes before it goes up again.
+                let quiet = paged.quiet[index].load(Ordering::Relaxed);
+                if quiet != 0 {
+                    paged.quiet[index].store(quiet - 1, Ordering::Relaxed);
+                    continue;
+                }
             }
             up.push(Move {
                 id: *id,
@@ -636,9 +665,8 @@ fn tick(ticks: u64, budget: &mut usize) {
         };
     let mut freed = 0;
     if !reached.is_empty() {
-        let most = reached.len();
         let mut all = usize::MAX;
-        freed += planned(reached, most, false, DOWN_TOUCHED, &mut all) * K64 as u64;
+        freed += planned(reached, DOWN_MOST, false, DOWN_TOUCHED, &mut all) * K64 as u64;
     }
     if pressed && moves() {
         let need = LOW.saturating_sub(free).max(live.saturating_sub(room));
@@ -807,6 +835,20 @@ fn seen_untouched(paged: &Paged, index: usize) -> bool {
 fn moves() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_PAGES").is_none_or(|v| v != "0"))
+}
+
+/// Whether pages the card was shown and the title never touched go up as
+/// well, after the warm ones (`VICTORY_PAGES_SEEN=1`). Off unless asked:
+/// "shown" takes in whole stretches from what the card reads by address to
+/// the end of its span (`lazy::want_onward`, up to 1 GiB), far more than the
+/// card reads. Run play-1201 (RX 7900 XTX) took 46,000 of them up, 2.9 GB at
+/// 8 MB/s for as long as it ran, while the processor read 13.4 GB of title
+/// memory on the card through the BAR ([`read_through`]) and the budget left
+/// to the textures' host copies shrank from 20.4 to 17.6 GB. What they gave
+/// where measured: 41.1 to 41.4 fps (RX 9070).
+fn seen_moves() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PAGES_SEEN").is_some_and(|v| v == "1"))
 }
 
 pub(super) fn line() -> Option<String> {
