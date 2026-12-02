@@ -8,7 +8,7 @@ No game files in here. Bring your own dump.
 
 ## Status
 
-Project is currently being rewritten. PRs are fine, but many will not carry over to the rewrite. No ETA yet.  
+Project owner is currently working on a rewrite in a new repo (private ATM). xmem is still maintained and will continue to improve.  
 
 ## Run
 
@@ -58,12 +58,13 @@ Settings go after the mode, or in `run.conf`:
 | `VICTORY_SMALL_CULL=2.5` | Small objects go sooner the higher it is (the title's 1.0; 0.25 to 16) |
 | `VICTORY_VEHICLE_LOD_BIAS=0.5` | Simpler distant vehicles the higher it is (the title's 0.0; -2 to 4) |
 | `VICTORY_SKIP_BINK=1` | Skip the title's movies that play once (logos, intro); `all` skips the looping menu backgrounds too (they stay dark). Off by default |
+| `VICTORY_SKIP_INTRO=1` | Skip only the intro movie, straight to the menu (the other movies play) |
 | `VICTORY_WARM=0` | Open the game without preparing pipelines first; they are made at first use |
 | `VICTORY_PLACED_COPIED=1` | Share GPU-written mips with compatible placed views, including views made after a copy. Off by default |
 | `VICTORY_KEEP_GPU_WRITTEN=1` | Preserve individual GPU-written mips through deferred title uploads. Enabled by `VICTORY_PLACED_COPIED=1` unless explicitly set to `0` |
 | `VICTORY_PANEL=full` | Performance panel: `full` (everything), `compact` (graph and a summary line), `fps` (just the frame rate) or `off`. `F3` hides it, `Shift+F3` steps through the modes; the in-game menu changes it at once |
 | `VICTORY_LOG=warn` | How much VIctory logs: `info` (default), `warn`, `error` or `off`; quieter runs format and write less text. Also takes a filter such as `victory_gpu=warn,info`. `VERBOSE=1` turns the Wine, vkd3d-proton and DXVK lines back on |
-| `VICTORY_MENU=1` | In-game settings menu on `F1` (off by default): Up/Down select, Left/Right change, Del clear. It edits the settings in this table, saves them at once to `local/menu.conf` (read after `run.conf`), and they apply at the next start (the menu's "Save and restart game" row restarts for you, "Quit game" closes it). Every setting, with its description and default, is listed in `run.conf.default`: add a switch there and it appears in the menu |
+| `VICTORY_MENU=0` | In-game settings menu on `F1` (on by default; `0` turns it off): Up/Down select, Left/Right change, Del clear. It edits the settings in this table, saves them at once to `local/menu.conf` (read after `run.conf`), and they apply at the next start (the menu's "Save and restart game" row restarts for you, "Quit game" closes it). Every setting, with its description and default, is listed in `run.conf.default`: add a switch there and it appears in the menu |
 | `MUTE=1` | No sound |
 | `LSFGVK_PROFILE=<profile>` | [lsfg-vk](https://lsfg-vk.dev) 2.x frame generation with that profile of its `conf.toml` (`LSFG_PROCESS=<entry>` for lsfg-vk 1.0). Off by default |
 
@@ -118,6 +119,44 @@ identical values have no observable change. Each traced present reports
 whether its replay reproduced the recorded RGB image. Image comparison also
 works when GPU replay is unavailable. The comparison uses the capture and
 reference PNGs independently of a game installation.
+
+## Controls
+Input: a gamepad connected or the keyboard as a pad while the window has focus:
+
+| Keys | Pad |
+|---|---|
+| W A S D / I J K L | left / right stick |
+| arrows | D-pad |
+| Enter, Backspace, X, Y | A, B, X, Y |
+| Q / E, Z / C | shoulders, triggers |
+| F / H | stick clicks |
+| Esc, Tab | Menu, View |
+
+With `VICTORY_KBM_PC=1` (off by default), the keyboard and mouse use a PC-style layout:
+
+| Input | Pad |
+|---|---|
+| `W A S D` | left stick |
+| `I J K L` | right stick fallback (mouse look when locked) |
+| mouse | right stick; `F2` or the backtick/tilde key locks/unlocks; `Esc`/`P` unlocks |
+| left mouse / right mouse | RT / LT |
+| `Left Shift` / `Right Shift`, `Enter` | A (sprint, confirm) |
+| `Space`, `X` | X (jump, climb, vault) |
+| `R`, `Backspace` | B (reload/melee, back/cancel) |
+| `F` | Y (enter/exit vehicle) |
+| `Tab` | LB (weapon wheel) |
+| `Q` | RB (cover/handbrake) |
+| `Left Ctrl` / `Right Ctrl` | L3 (crouch/stealth/horn) |
+| `C`, `Caps Lock`, `H`, middle mouse | R3 (look behind/special) |
+| `E`, `Right arrow` | D-pad Right (interact/talk) |
+| `Up arrow`, `M` | D-pad Up (phone/menu) |
+| `Down arrow`, `Z` | D-pad Down (character wheel/minimap) |
+| `Left arrow`, `G` | D-pad Left (throw/context left) |
+| `Esc` | Menu (also unlocks mouse look) |
+| `P` | Pause/Map (also unlocks mouse look) |
+| `V` | View |
+
+`VICTORY_MOUSE_SENS` scales mouse look; `VICTORY_MOUSE_INVERT_Y=1` inverts Y.
 
 ## Patches
 
