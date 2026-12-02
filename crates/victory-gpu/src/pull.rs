@@ -93,7 +93,7 @@ fn on() -> bool {
 /// Whether copies at `copy_mb_s` are clearly faster than processor reads at
 /// `cpu_mb_s`; an unmeasured processor speed leaves the choice alone.
 fn worth_it(copy_mb_s: u64, cpu_mb_s: u64) -> bool {
-    cpu_mb_s == 0 || copy_mb_s.saturating_mul(WORTH_IT) >= cpu_mb_s
+    cpu_mb_s == 0 || copy_mb_s >= cpu_mb_s.saturating_mul(WORTH_IT)
 }
 
 /// Turns copies off for the run once they have moved enough bytes to judge
