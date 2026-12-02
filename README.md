@@ -8,7 +8,7 @@ No game files in here. Bring your own dump.
 
 ## Status
 
-Project is currently being rewritten. PRs are fine, but many will not carry over to the rewrite. No ETA yet.  
+Project owner is currently working on a rewrite in a new repo (private ATM). xmem is still maintained and will continue to improve.  
 
 ## Run
 
