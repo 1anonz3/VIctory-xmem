@@ -5,21 +5,27 @@ use super::bitcode::{Attr, Bin, Cast, Term, V};
 use super::shader::{OP_BVH64_INTERSECT_RAY, Shader, flags};
 use crate::bvh;
 
-/// Add the base and node offset in BVH64 pointer units. Bits 6..47 of the
-/// byte address become bits 3..44 of the pointer, so canonical VA sign
-/// extension cannot affect the result. Both byte operands are 64-byte
-/// aligned, making the shift down by three exact before the addition.
-pub(super) fn card_pointer(s: &mut Shader, c: usize, base: [V; 2], offset: V, kind: V) -> V {
+const BVH64_ADDRESS_MASK: u64 = ((1 << 42) - 1) << 3;
+
+/// The GPU address of the first guest node in BVH64 pointer units, biased
+/// so the shader can add the absolute guest node number directly.
+pub const fn bvh64_base_words(gpu: u64, first_node: u32) -> [u32; 2] {
+    let base = ((gpu >> 8) << 5).wrapping_sub((first_node as u64) << 3) & BVH64_ADDRESS_MASK;
+    [base as u32, (base >> 32) as u32]
+}
+
+/// Add in pointer units. Bits 6..47 of the byte address become bits 3..44
+/// of the pointer, so canonical VA sign extension cannot affect the result.
+pub(super) fn card_pointer(s: &mut Shader, c: usize, base: [V; 2], number: V, kind: V) -> V {
     let i64t = s.m.int(64);
-    let [k3, k5, k37] = [3, 5, 37].map(|n| s.m.int_const(i64t, n));
+    let [k3, k32] = [3, 32].map(|n| s.m.int_const(i64t, n));
     let lo = s.m.cast(c, Cast::ZExt, base[0], i64t);
     let hi = s.m.cast(c, Cast::ZExt, base[1], i64t);
-    let lo = s.m.bin(c, Bin::Shl, lo, k5);
-    let hi = s.m.bin(c, Bin::Shl, hi, k37);
+    let hi = s.m.bin(c, Bin::Shl, hi, k32);
     let base = s.m.bin(c, Bin::Or, lo, hi);
-    let offset = s.m.bin(c, Bin::Shl, offset, k3);
-    let node = s.m.bin(c, Bin::Add, base, offset);
-    let address_bits = s.m.int_const(i64t, ((1i64 << 42) - 1) << 3);
+    let number = s.m.bin(c, Bin::Shl, number, k3);
+    let node = s.m.bin(c, Bin::Add, base, number);
+    let address_bits = s.m.int_const(i64t, BVH64_ADDRESS_MASK as i64);
     let address = s.m.bin(c, Bin::And, node, address_bits);
     let kind = s.m.cast(c, Cast::ZExt, kind, i64t);
     s.m.bin(c, Bin::Or, address, kind)
@@ -113,16 +119,16 @@ pub fn node_probe() -> Vec<u8> {
     let buffer = s.root_uav_handle(0);
     let (i32t, res, found) = (s.t.i32, s.t.res_ret, s.t.cbuf_ret);
     let (undef, align) = (s.m.undef(i32t), s.m.i32(4));
-    let (at, two) = (s.m.i32(NODE_PROBE_ADDRESS), s.m.i8(3));
+    let (at, all) = (s.m.i32(NODE_PROBE_ADDRESS), s.m.i8(15));
     let address = s.op(
         b,
         "rawBufferLoad.f32",
         Attr::ReadOnly,
         res,
         139,
-        &[buffer, at, undef, two, align],
+        &[buffer, at, undef, all, align],
     );
-    let address: [_; 2] = std::array::from_fn(|k| {
+    let address: [_; 4] = std::array::from_fn(|k| {
         let f = s.m.extract(b, address, k as u32);
         s.m.cast(b, Cast::Bitcast, f, i32t)
     });
@@ -165,9 +171,9 @@ pub fn node_probe() -> Vec<u8> {
             let pointer = if case >= 4 {
                 s.m.int_const(i64t, -1)
             } else {
-                let offset = s.m.int_const(i64t, i64::from(pointer >> 3));
+                let number = s.m.int_const(i64t, i64::from(pointer >> 3));
                 let kind = s.m.i32(pointer & 7);
-                card_pointer(&mut s, b, address, offset, kind)
+                card_pointer(&mut s, b, [address[2], address[3]], number, kind)
             };
             let low = s.m.cast(b, Cast::Trunc, pointer, i32t);
             let high = s.m.bin(b, Bin::LShr, pointer, k32);
@@ -232,16 +238,19 @@ mod tests {
             let hi = (random >> 32) as u32;
             let base48 = u64::from(lo) << 8 | u64::from(hi) << 40;
             let canonical = (((base48 << 16) as i64) >> 16) as u64;
-            for offset in [0, 1, (1 << 31) - 1, !0, random.rotate_left(17)] {
-                let kind = (random & 7) as u32;
-                let base = [s.m.i32(lo), s.m.i32(hi)];
-                let at = s.m.int_const(i64t, offset as i64);
-                let node_kind = s.m.i32(kind);
-                let result = card_pointer(&mut s, b, base, at, node_kind);
-                let expected = ((canonical.wrapping_add(offset << 6) >> 3) & mask)
-                    | u64::from(kind);
-                let call = s.op(b, "pointerTest", Attr::NoUnwind, s.t.void, 0, &[result]);
-                cases.push((call, expected, base48, offset));
+            for first in [0, 1, 0x10000, hi] {
+                for offset in [0, 1, (1 << 31) - 1, !0, random.rotate_left(17)] {
+                    let kind = (random & 7) as u32;
+                    let base = bvh64_base_words(base48, first).map(|word| s.m.i32(word));
+                    let number = u64::from(first).wrapping_add(offset);
+                    let at = s.m.int_const(i64t, number as i64);
+                    let node_kind = s.m.i32(kind);
+                    let result = card_pointer(&mut s, b, base, at, node_kind);
+                    let expected = ((canonical.wrapping_add(offset << 6) >> 3) & mask)
+                        | u64::from(kind);
+                    let call = s.op(b, "pointerTest", Attr::NoUnwind, s.t.void, 0, &[result]);
+                    cases.push((call, expected, base48, offset));
+                }
             }
         }
         s.m.terminate(b, Term::Ret);
