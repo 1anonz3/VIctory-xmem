@@ -95,8 +95,8 @@ existing `local/menu.conf` is migrated once, with a backup at
 | `VICTORY_OUTPUT` | `2560x1440` | Output size; with FSR 4, 3840x2160 unless set |
 | `VICTORY_FULLSCREEN` | unset | `1`: borderless fullscreen |
 | `VICTORY_FRAME_INTERVAL_MS` | unset | 16.667 is 60 fps, 33.333 is 30 fps, 0 is no wait |
-| `VICTORY_FSR_4K` | unset | FSR 4 to the output size; requires `CONSOLE=series-x` and `./setup.sh fsr4` |
-| `VICTORY_FIDELITYFX_FRAMEGEN` | unset | AMD frame generation over FSR 4 |
+| `VICTORY_FSR_4K` | unset | FSR 4 (or FSR 3.1 fallback on RDNA 2/3) to the output size; requires `CONSOLE=series-x` and `./setup.sh fsr4` |
+| `VICTORY_FIDELITYFX_FRAMEGEN` | unset | AMD frame generation over FSR 4 (or FSR 3.1 fallback on RDNA 2/3) |
 | `VICTORY_BVH_BUILDER` | `1` | `0`: no ray tracing |
 | `VICTORY_CARD_PULL` | unset | `0`: CPU reads GPU memory; `1`: GPU copies; unset auto |
 | `VICTORY_PANEL` | `full` | `full`, `compact`, `fps`, `off`; `F3` hides, `Shift+F3` steps |
