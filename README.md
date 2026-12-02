@@ -120,6 +120,19 @@ whether its replay reproduced the recorded RGB image. Image comparison also
 works when GPU replay is unavailable. The comparison uses the capture and
 reference PNGs independently of a game installation.
 
+## Controls
+Input: a gamepad connected or the keyboard as a pad while the window has focus:
+
+| Keys | Pad |
+|---|---|
+| W A S D / I J K L | left / right stick |
+| arrows | D-pad |
+| Enter, Backspace, X, Y | A, B, X, Y |
+| Q / E, Z / C | shoulders, triggers |
+| F / H | stick clicks |
+| Esc, Tab | Menu, View |
+
+
 ## Patches
 
 `patches/` holds what changes in Mesa, vkd3d-proton and Wine
