@@ -200,6 +200,13 @@ With `VICTORY_KBM_PC=1` (off by default), the keyboard and mouse use a PC-style 
 
 `VICTORY_MOUSE_SENS` scales mouse look; `VICTORY_MOUSE_INVERT_Y=1` inverts Y.
 
+## Wine
+
+A crash in `ntdll.dll` (`RtlWakeAddressSingle`, a read near null) or a freeze
+at a random moment, minutes or hours in, is Wine's wait-on-address wake race,
+fixed in Wine by `81e52628b` (2026-10-14). `tools/wake-race.sh` tells whether
+the Wine or Proton you run on has it; if it does, use one that has that commit.
+
 ## Patches
 
 `patches/` holds what changes in Mesa, vkd3d-proton and Wine
