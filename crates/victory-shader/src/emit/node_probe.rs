@@ -5,21 +5,20 @@ use super::bitcode::{Attr, Bin, Cast, Term, V};
 use super::shader::{OP_BVH64_INTERSECT_RAY, Shader, flags};
 use crate::bvh;
 
-/// Reconstruct the card's canonical VA from 256-byte units, add a node
-/// offset in 64-byte units, and encode the BVH64 pointer.
+/// Add the base and node offset in BVH64 pointer units. Bits 6..47 of the
+/// byte address become bits 3..44 of the pointer, so canonical VA sign
+/// extension cannot affect the result. Both byte operands are 64-byte
+/// aligned, making the shift down by three exact before the addition.
 pub(super) fn card_pointer(s: &mut Shader, c: usize, base: [V; 2], offset: V, kind: V) -> V {
     let i64t = s.m.int(64);
-    let [k3, k6, k8, k16, k40] = [3, 6, 8, 16, 40].map(|n| s.m.int_const(i64t, n));
+    let [k3, k5, k37] = [3, 5, 37].map(|n| s.m.int_const(i64t, n));
     let lo = s.m.cast(c, Cast::ZExt, base[0], i64t);
     let hi = s.m.cast(c, Cast::ZExt, base[1], i64t);
-    let lo = s.m.bin(c, Bin::Shl, lo, k8);
-    let hi = s.m.bin(c, Bin::Shl, hi, k40);
-    let base48 = s.m.bin(c, Bin::Or, lo, hi);
-    let base_shl = s.m.bin(c, Bin::Shl, base48, k16);
-    let base_va = s.m.bin(c, Bin::AShr, base_shl, k16);
-    let offset = s.m.bin(c, Bin::Shl, offset, k6);
-    let node_va = s.m.bin(c, Bin::Add, base_va, offset);
-    let node = s.m.bin(c, Bin::LShr, node_va, k3);
+    let lo = s.m.bin(c, Bin::Shl, lo, k5);
+    let hi = s.m.bin(c, Bin::Shl, hi, k37);
+    let base = s.m.bin(c, Bin::Or, lo, hi);
+    let offset = s.m.bin(c, Bin::Shl, offset, k3);
+    let node = s.m.bin(c, Bin::Add, base, offset);
     let address_bits = s.m.int_const(i64t, ((1i64 << 42) - 1) << 3);
     let address = s.m.bin(c, Bin::And, node, address_bits);
     let kind = s.m.cast(c, Cast::ZExt, kind, i64t);
@@ -218,6 +217,41 @@ pub fn node_probe_matches(results: &[[u32; 4]; NODE_PROBE_CASES]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn card_pointer_preserves_canonical_address_bits_and_carry() {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let i64t = s.m.int(64);
+        let mask = ((1u64 << 42) - 1) << 3;
+        let mut cases = Vec::new();
+        let mut random = 1u64;
+        for _ in 0..1024 {
+            random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let lo = random as u32;
+            let hi = (random >> 32) as u32;
+            let base48 = u64::from(lo) << 8 | u64::from(hi) << 40;
+            let canonical = (((base48 << 16) as i64) >> 16) as u64;
+            for offset in [0, 1, (1 << 31) - 1, !0, random.rotate_left(17)] {
+                let kind = (random & 7) as u32;
+                let base = [s.m.i32(lo), s.m.i32(hi)];
+                let at = s.m.int_const(i64t, offset as i64);
+                let node_kind = s.m.i32(kind);
+                let result = card_pointer(&mut s, b, base, at, node_kind);
+                let expected = ((canonical.wrapping_add(offset << 6) >> 3) & mask)
+                    | u64::from(kind);
+                let call = s.op(b, "pointerTest", Attr::NoUnwind, s.t.void, 0, &[result]);
+                cases.push((call, expected, base48, offset));
+            }
+        }
+        s.m.terminate(b, Term::Ret);
+        // Execute the emitted integer operations through the constant folder.
+        s.m.optimise(super::super::bitcode::opt::FOLD);
+        for (call, expected, base48, offset) in cases {
+            let folded = s.m.test_call_arg(call, 1).and_then(|v| s.m.int_k(v));
+            assert_eq!(folded, Some((64, expected)), "{base48:#x} + {offset:#x}");
+        }
+    }
 
     #[test]
     fn mixed_probe_nodes_match_the_software_reference() {
