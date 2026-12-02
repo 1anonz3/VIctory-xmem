@@ -31,7 +31,7 @@ use super::{
     Attr, Bin, Cast, Fields, Inst, Lower, Operand, Reg, RootType, Term, V, Why, flags, pred,
 };
 use crate::bvh;
-use crate::emit::node_probe::{card_pointer, card_result};
+use crate::emit::node_probe::{card_contains, card_pointer, card_result};
 use crate::resource::BvhNodes;
 
 #[cfg(test)]
@@ -545,17 +545,11 @@ impl<'a> Lower<'a> {
             std::array::from_fn(|k| self.host_word(RootType::Other(USER_MEMORY_CARD), 0, k as u32));
         let c = self.cur;
         let i64t = self.s.m.int(64);
-        let first = self.s.m.cast(c, Cast::ZExt, card[2], i64t);
-        let held = self.s.m.cast(c, Cast::ZExt, card[3], i64t);
         let box32 = self.s.m.i32(5);
         let wide = self.s.m.cmp(c, pred::EQ, kind, box32);
         let tail = self.s.m.cast(c, Cast::ZExt, wide, i64t);
         let end = self.s.m.bin(c, Bin::Add, number, tail);
-        let from = self.s.m.bin(c, Bin::Sub, number, first);
-        let last_from = self.s.m.bin(c, Bin::Sub, end, first);
-        let on_card = self.s.m.cmp(c, pred::IULT, from, held);
-        let last_on_card = self.s.m.cmp(c, pred::IULT, last_from, held);
-        let on_card = self.s.m.bin(c, Bin::And, on_card, last_on_card);
+        let on_card = card_contains(&mut self.s, c, [card[2], card[3]], number, end);
         let spanned = self.s.m.cmp(c, pred::IULE, end, last);
         let there = self.s.m.bin(c, Bin::And, on_card, spanned);
         let triangle_limit = self.s.m.i32(4);

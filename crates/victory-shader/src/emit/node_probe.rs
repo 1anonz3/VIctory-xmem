@@ -1,7 +1,7 @@
 //! Synthetic BVH nodes used to qualify hardware traversal. The producer
 //! writes them through a UAV and the consumer reads them after a UAV barrier.
 
-use super::bitcode::{Attr, Bin, Cast, Term, V};
+use super::bitcode::{Attr, Bin, Cast, Term, V, pred};
 use super::shader::{OP_BVH64_INTERSECT_RAY, Shader, flags};
 use crate::bvh;
 
@@ -29,6 +29,20 @@ pub(super) fn card_pointer(s: &mut Shader, c: usize, base: [V; 2], number: V, ki
     let address = s.m.bin(c, Bin::And, node, address_bits);
     let kind = s.m.cast(c, Cast::ZExt, kind, i64t);
     s.m.bin(c, Bin::Or, address, kind)
+}
+
+/// The host publishes the start and length of a window in 64-byte nodes.
+/// Their sum fits in a dword. The extent check proves that both endpoints
+/// fit in a dword too: the decoded node number is below 2^62 and end is
+/// at most one node later. An empty window admits no node.
+pub(super) fn card_contains(s: &mut Shader, c: usize, window: [V; 2], number: V, end: V) -> V {
+    let i64t = s.m.int(64);
+    let limit = s.m.bin(c, Bin::Add, window[0], window[1]);
+    let limit = s.m.cast(c, Cast::ZExt, limit, i64t);
+    let upper = s.m.cmp(c, pred::IULT, end, limit);
+    let low = s.m.cast(c, Cast::Trunc, number, s.t.i32);
+    let lower = s.m.cmp(c, pred::IUGE, low, window[0]);
+    s.m.bin(c, Bin::And, lower, upper)
 }
 
 pub(super) fn card_result(s: &mut Shader, c: usize, missing_triangle: V, found: V) -> [V; 4] {
@@ -259,6 +273,45 @@ mod tests {
         for (call, expected, base48, offset) in cases {
             let folded = s.m.test_call_arg(call, 1).and_then(|v| s.m.int_k(v));
             assert_eq!(folded, Some((64, expected)), "{base48:#x} + {offset:#x}");
+        }
+    }
+
+    #[test]
+    fn card_bounds_match_the_relative_checks() {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let i64t = s.m.int(64);
+        let mut cases = Vec::new();
+        let mut random = 17u64;
+        for _ in 0..512 {
+            random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let first = ((random >> 32) as u32) & 0x7fff_ffff;
+            let len = (random as u32) % ((1 << 31) - first);
+            for (first, len) in [(0, 0), (0x10000, 0), (0x10000, 1),
+                                 (0x10000, (1 << 31) - 0x10000), (first, len)] {
+                let start = u64::from(first);
+                let limit = start + u64::from(len);
+                for number in [0, start.saturating_sub(1), start, limit.saturating_sub(1),
+                               limit, 1 << 32, random >> 2] {
+                    for tail in [0, 1] {
+                        let after = number + tail;
+                        let expected = number.wrapping_sub(start) < u64::from(len)
+                            && after.wrapping_sub(start) < u64::from(len);
+                        let window = [first, len].map(|n| s.m.i32(n));
+                        let a = s.m.int_const(i64t, number as i64);
+                        let z = s.m.int_const(i64t, after as i64);
+                        let found = card_contains(&mut s, b, window, a, z);
+                        let call = s.op(b, "cardBoundsTest", Attr::NoUnwind, s.t.void, 0, &[found]);
+                        cases.push((call, expected));
+                    }
+                }
+            }
+        }
+        s.m.terminate(b, Term::Ret);
+        s.m.optimise(super::super::bitcode::opt::FOLD);
+        for (call, expected) in cases {
+            let folded = s.m.test_call_arg(call, 1).and_then(|v| s.m.int_k(v));
+            assert_eq!(folded, Some((1, u64::from(expected))));
         }
     }
 

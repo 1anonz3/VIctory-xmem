@@ -19,6 +19,8 @@ const K64: usize = 64 << 10;
 
 pub const CELL: usize = 4 << 20;
 pub const SPACE: (usize, usize) = (CELL, 1 << 37);
+// Native BVH bounds add the start and length in 64-byte nodes as a dword.
+const _: () = assert!(SPACE.1 >> 6 <= u32::MAX as usize);
 
 const APPLICATION_INFO: u32 = 0;
 const INSTANCE_CREATE_INFO: u32 = 1;
