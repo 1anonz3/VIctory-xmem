@@ -8,7 +8,7 @@ No game files in here. Bring your own dump.
 
 ## Status
 
-slow down on the pr's and issues this whole thing is being rewritten
+Project is currently being rewritten. PRs are fine, but many will not carry over to the rewrite. No ETA yet.  
 
 ## Run
 
