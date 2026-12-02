@@ -6,10 +6,9 @@ console shares it, so nothing is copied back and forth every frame.
 
 No game files in here. Bring your own dump.
 
-## Status (2026-11-27)
+## Status
 
-About 44 fps at 1080p (Series X profile, ray tracing off) on the one machine
-tested: Ryzen 9 5950X, 32 GB, RX 9070 XT, Arch, Wine 11.22.
+slow down on the pr's and issues this whole thing is being rewritten
 
 ## Run
 
