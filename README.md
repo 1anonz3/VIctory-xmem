@@ -51,6 +51,8 @@ Settings go after the mode, or in `run.conf`:
 | `KEEP_FREE=4096` | MiB of RAM left to the rest of the system (default 8192); the game gets what is available less this, and stutters under 12 GiB |
 | `VICTORY_FSR_4K=performance` | FSR 4 (quality, balanced or performance) to `VICTORY_OUTPUT`, 4K unless set, after `./setup.sh fsr4` |
 | `VICTORY_FIDELITYFX_FRAMEGEN=1` | AMD frame generation (FSR 3.1) on top of `VICTORY_FSR_4K`. An interface the title presents on a plane of its own stays sharp; otherwise it is interpolated with the scene |
+| `VICTORY_FIDELITYFX_FRAMEGEN_DIRECT=1` | With `VICTORY_FIDELITYFX_FRAMEGEN=1`: frame generation without AMD's proxy swap chain. The frames are generated and presented on VIctory's own queue, the real one about half a frame after the generated one, so the proxy's second queue does not share the card's only graphics queue with the game (RADV). Off by default; the log's `stats: fg_direct` line counts the presents and where the real frames landed |
+| `VICTORY_FIDELITYFX_FRAMEGEN_DEBUG=7` | AMD's frame generation overlays, summed: 1 tear lines, 2 reset indicators, 4 debug view, 16 pacing lines (the proxy only) |
 | `VICTORY_UI_PLANE=3840x2160` | Separate 4K HUD plane, including with host FSR |
 | `VICTORY_FSR_HOST=1` | FSR 4 for the title's own upscaling at its own sizes, any profile (Series S: 720p to 1080p), after `./setup.sh fsr4` |
 | `VICTORY_PRESENT_TIMING=1` | Log time spent in Present, successful render presents, SDK-generated frames and DXGI display timestamps where available |
