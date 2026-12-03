@@ -17,7 +17,7 @@ fi
 # only copy with it.
 backup_saves() {
   local src=${SAVES_DATA_DIR:-$PWD/local/data/7952987A}
-  local dest=${SAVES_BACKUP_DIR:-$HOME/Games/GTA6/saves}
+  local dest=${SAVES_BACKUP_DIR:-$PWD/saves-backup}
   local files=()
   [ -d "$src/saves" ] && files+=(saves)
   [ -e "$src/storage/settings" ] && files+=(storage/settings)
