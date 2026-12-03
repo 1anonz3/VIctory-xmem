@@ -109,6 +109,7 @@ kept.
 | `VICTORY_KEEP_GPU_WRITTEN` | unset | 0, 1 | Keeps GPU-written mips through deferred uploads. `VICTORY_PLACED_COPIED=1` enables it unless this is set to `0` |
 | `VICTORY_GLASS_DITHER_OFF` | unset | 0, 1 | Stops blinking stripes on house window glass |
 | `VICTORY_GLASS_DIRT_OPACITY` | unset | 0.2 to 0.6 | Removes grey vertical drips on house window glass; 0.4 keeps average brightness |
+| `VICTORY_QUAD_GUARD` | unset | 1, 2 | Gives 0 for a pixel quad read from a neighbour that did not run the block, against noise; 2 also covers pixel swizzle quad reads |
 | `VICTORY_KILL_CONTINUE` | unset | 0, 1 | Keeps killed pixels in their quad, for blinking frosted-glass lines |
 
 ### Runtime-only settings

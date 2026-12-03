@@ -68,6 +68,11 @@ VICTORY_FULLSCREEN_RES=
 # With VICTORY_FULLSCREEN=1, black bars on non-16:9 screens.
 VICTORY_PILLARBOX=
 
+# Guard pixel quad reads from lanes that did not run the block; 2: also the
+# pixel swizzle quad reads.
+# choices: 1|2
+VICTORY_QUAD_GUARD=
+
 # Ray tracing (0: off).
 VICTORY_BVH_BUILDER=1
 
