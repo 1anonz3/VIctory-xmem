@@ -186,13 +186,16 @@ reference PNGs independently of a game installation.
 
 ## Benchmark
 
-`VICTORY_BENCH=rt ./run.sh play` (or `nort` for no ray tracing) runs a
+`./run.sh play VICTORY_BENCH=rt` (or `nort` for no ray tracing) runs a
 [PortWatch](https://portwatch-vi.xyz/lab/#report) benchmark: Series X, FSR 4
 Quality to 3840x2160, no frame generation, intro skipped, full panel. It presses
 Enter through the first minute, closes after `VICTORY_BENCH_MINUTES` (5 by
 default, 1 to 240), saves `screenshot.png` and `bench_stats.txt` under
 `local/benchmark/<date>-rt|nort/`, writes `bench_results.txt`, and restarts
 with your settings. A crash writes the results and restarts too.
+
+Put these after the mode like other settings, or in `run.conf`; a
+`VICTORY_...=... ./run.sh` prefix is cleared.
 
 ## Controls
 Input: a gamepad connected or the keyboard as a pad while the window has focus:
