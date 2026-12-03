@@ -48,6 +48,8 @@ shell line before `run.sh` are cleared; put them after the mode instead:
 | `VICTORY_KBM_PC=1` | PC-style keyboard and mouse controls (see [Controls](#controls)) |
 | `VICTORY_DUALSENSE=1` | A DualSense on USB: the PS5 build's light bar, adaptive triggers and haptics (see [Controls](#controls)) |
 | `VICTORY_DUALSHOCK=1` | A DualShock 4 on USB or Bluetooth: light bar colours only (no adaptive triggers or haptics) |
+| `VICTORY_RUMBLE_GAIN=2` | Sony pad rumble strength, 0.5 to 8 |
+| `VICTORY_DUALSENSE_RUMBLE=0` | Leave a Sony pad's rumble motors alone |
 | `VICTORY_HAPTICS_GAIN_DB=8` | DualSense haptics gain in dB (default 8) |
 | `VICTORY_PILLARBOX=1` | With `VICTORY_FULLSCREEN=1`, black bars on a screen that is not 16:9 (ultrawide); uses a little more VRAM |
 | `VICTORY_BVH_BUILDER=0` | No ray tracing |
@@ -233,6 +235,9 @@ default); `VICTORY_HAPTICS_LOG=1` logs their levels.
 With `VICTORY_DUALSHOCK=1` (off by default), a DualShock 4 on USB or Bluetooth
 shows the PS5 build's light bar colours. It has no adaptive triggers or
 actuator haptics; those need a DualSense.
+
+`VICTORY_RUMBLE_GAIN` scales either pad's motors (2 by default);
+`VICTORY_DUALSENSE_RUMBLE=0` leaves them alone.
 
 ## Wine
 
