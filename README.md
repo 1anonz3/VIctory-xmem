@@ -21,9 +21,10 @@ separate private repository.
 
 - The first run asks for your game folder and writes `run.conf`. You can instead
   set `GAME=/path/to/your/dump` in it.
-- The first `play` prepares every pipeline before the game opens: several
-  minutes and roughly 6 GiB of cache (empirical). If interrupted, run `play`
-  again to resume.
+- The first `play` opens the game once to learn its pipelines: it presses
+  Enter by itself, closes, prepares them all and opens again. Leave it alone
+  until then: several minutes and roughly 8 GiB of cache (empirical). If
+  interrupted, run `play` again to resume.
 - With `VICTORY_WARM=0`, the game opens at once and builds pipelines at first
   use: missing geometry and stutter at first, improving as the cache fills.
 
