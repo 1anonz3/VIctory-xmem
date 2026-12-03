@@ -90,7 +90,7 @@ shell line before `run.sh` are cleared; put them after the mode instead:
 ## Presets
 
 `VICTORY_PRESET=potato|low|medium|high|ultra` applies one of the presets in
-`run.<preset>.conf`. The F1 menu lists the same five. Settings in `run.conf`,
+`presets/<preset>.conf`. The F1 menu lists the same five. Settings in `run.conf`,
 `local/menu.conf` or after the mode on the command line override the preset:
 
 ```bash
