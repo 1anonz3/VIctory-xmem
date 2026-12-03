@@ -46,9 +46,12 @@ Run the ignored GPU test with the Windows-target test runner and a Windows
 SDK DXC. Under Wine, use the same patched vkd3d-proton and RADV as the game.
 
 ```sh
-cargo test --release -p victory-gpu --lib host::rtbench::bench_title_memory_reads -- --ignored --nocapture > guest-reads.log
+PKG=victory-gpu ./build.sh test --lib host::rtbench::bench_title_memory_reads -- --ignored --nocapture > guest-reads.log
 grep '^{"benchmark":"rt_guest_reads"' guest-reads.log > guest-reads.jsonl
 ```
+
+On Windows, use `cargo test --release -p victory-gpu --lib
+ host::rtbench::bench_title_memory_reads -- --ignored --nocapture`.
 
 The test uses the same deterministic node bytes and verifies the entire
 output against the first case at each depth. It compares uniform and
