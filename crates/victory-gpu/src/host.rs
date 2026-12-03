@@ -2474,7 +2474,7 @@ fn landable(line: &[Option<u64>], completed: u64) -> usize {
 
 #[cfg(test)]
 mod relay_tests {
-    use super::landable;
+    use super::{LATE_MOST, LATE_MOST_MAX, LATE_MOST_MIN, landable, parse_late_most};
 
     /// Two flights and what follows each: nothing of the second lands
     /// before the card has run it, and nothing behind a flight lands
@@ -2495,22 +2495,70 @@ mod relay_tests {
         assert_eq!(landable(&line[3..], 5), 0);
         assert_eq!(landable(&line[3..], 6), 2);
     }
+
+    #[test]
+    fn parse_late_most_handles_bounds_and_invalid_values() {
+        assert_eq!(parse_late_most(None), (LATE_MOST, true));
+        assert_eq!(parse_late_most(Some("")), (LATE_MOST, true));
+        assert_eq!(parse_late_most(Some("   ")), (LATE_MOST, true));
+        assert_eq!(parse_late_most(Some("0")), (LATE_MOST_MIN, true));
+        assert_eq!(parse_late_most(Some("1")), (LATE_MOST_MIN, true));
+        assert_eq!(parse_late_most(Some("63")), (LATE_MOST_MIN, true));
+        assert_eq!(parse_late_most(Some("64")), (64, true));
+        assert_eq!(parse_late_most(Some(" 512 ")), (512, true));
+        assert_eq!(parse_late_most(Some("513")), (LATE_MOST_MAX, true));
+        assert_eq!(parse_late_most(Some("2048")), (LATE_MOST_MAX, true));
+        assert_eq!(parse_late_most(Some("abc")), (LATE_MOST, false));
+        assert_eq!(parse_late_most(Some("-1")), (LATE_MOST, false));
+        assert_eq!(parse_late_most(Some("0x200")), (LATE_MOST, false));
+        assert_eq!(parse_late_most(Some("512.0")), (LATE_MOST, false));
+        assert_eq!(
+            parse_late_most(Some("99999999999999999999999999")),
+            (LATE_MOST, false)
+        );
+    }
 }
 
 /// The most host lists in the air before the flights are settled: their dynamic
 /// descriptor slots, upload memory and scratch chunks are held until then, and
 /// a frame's lists held all at once ran the slots out before (run 45).
 const LATE_MOST: usize = 256;
+const LATE_MOST_MIN: usize = 64;
+/// Bounded by `crate::list::IDLE_MOST.0` (512 idle host lists) so a full settle
+/// does not drop and churn host lists, and keeps dynamic descriptor slot usage
+/// bounded on `PORTABLE_VIEWS` hosts.
+const LATE_MOST_MAX: usize = 512;
 
-/// Runtime cap for host lists in the air (`VICTORY_LATE_MOST`, 64..=2048;
-/// default [`LATE_MOST`]).
+/// Parses `VICTORY_LATE_MOST` into `(limit, valid)`. Unset or empty uses
+/// [`LATE_MOST`] without warning; unparseable values fall back to [`LATE_MOST`]
+/// with `valid = false`.
+fn parse_late_most(raw: Option<&str>) -> (usize, bool) {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (LATE_MOST, true);
+    };
+    match trimmed.parse::<usize>() {
+        Ok(n) => (n.clamp(LATE_MOST_MIN, LATE_MOST_MAX), true),
+        Err(_) => (LATE_MOST, false),
+    }
+}
+
+/// Runtime cap for host lists in the air (`VICTORY_LATE_MOST`,
+/// [`LATE_MOST_MIN`]..=[`LATE_MOST_MAX`]; default [`LATE_MOST`]).
 fn late_most() -> usize {
     static MOST: OnceLock<usize> = OnceLock::new();
     *MOST.get_or_init(|| {
-        std::env::var("VICTORY_LATE_MOST")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .map_or(LATE_MOST, |n| n.clamp(64, 2048))
+        let raw = std::env::var("VICTORY_LATE_MOST").ok();
+        let (limit, valid) = parse_late_most(raw.as_deref());
+        if !valid {
+            tracing::warn!(
+                value = raw.as_deref().unwrap_or(""),
+                default = LATE_MOST,
+                min = LATE_MOST_MIN,
+                max = LATE_MOST_MAX,
+                "VICTORY_LATE_MOST could not be parsed; using default"
+            );
+        }
+        limit
     })
 }
 
@@ -2674,7 +2722,7 @@ struct Sent {
 ///    bottom-of-pipe write is known to satisfy, at an address a flight may
 ///    write ([`late_met`]);
 /// 4. the title blocks on a fence without an event;
-/// 5. the flights hold [`LATE_MOST`] host lists.
+/// 5. the flights hold [`late_most`] host lists (default [`LATE_MOST`], 256).
 ///
 /// The present is none of them: the copy to the back buffer is sent as a
 /// flight of its own (`Host::execute_own`, a list of its own for each
