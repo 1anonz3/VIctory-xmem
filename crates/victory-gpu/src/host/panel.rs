@@ -813,6 +813,7 @@ impl Counters {
 
 struct Snapshot {
     fps: f64,
+    direct_present_fps: Option<f64>,
     ms: f64,
     low_1pct_fps: f64,
     worst_ms: f64,
@@ -1150,11 +1151,17 @@ impl GdiSurface {
         );
 
         if mode == MODE_FPS {
-            let head = format!("{:5.1} FPS", s.fps);
+            let head = s.direct_present_fps.map_or_else(
+                || format!("{:5.1} FPS", s.fps),
+                |total| format!("{:.1}>{:.1} FPS", s.fps, total),
+            );
             self.text(self.font_head, 9, 6, self.wide - 18, &head, fps_col(s.fps));
             return;
         }
-        let head = format!("{:5.1} FPS  {:5.1} ms", s.fps, s.ms);
+        let head = s.direct_present_fps.map_or_else(
+            || format!("{:5.1} FPS  {:5.1} ms", s.fps, s.ms),
+            |total| format!("{:.1}>{:.1} FPS", s.fps, total),
+        );
         self.text(self.font_head, 9, 6, HEAD_W, &head, fps_col(s.fps));
         // The size the title renders at, the output size, and what scales it;
         // just the size when it renders at the output size.
@@ -2028,6 +2035,8 @@ fn blit(
 pub(super) struct Panel {
     since: Instant,
     frames: u32,
+    generated_before: u64,
+    suspended: bool,
     last: Instant,
     worst: f64,
     cost: Duration,
@@ -2057,6 +2066,8 @@ impl Panel {
         Panel {
             since: now,
             frames: 0,
+            generated_before: crate::framegen::direct_generated_count(),
+            suspended: false,
             last: now,
             worst: 0.0,
             cost: Duration::ZERO,
@@ -2082,17 +2093,25 @@ impl Panel {
         self.keys.poll();
         self.menu_keys.poll();
         if menu_open() {
+            self.suspended = true;
+            self.generated_before = crate::framegen::direct_generated_count();
             self.frames = 0;
             return;
         }
         let mode = mode_cell().load(Ordering::Relaxed);
         if mode == MODE_HIDDEN {
+            self.suspended = true;
+            self.generated_before = crate::framegen::direct_generated_count();
             self.frames = 0;
             return;
         }
         let now = Instant::now();
-        if self.frames == 0 && now.saturating_duration_since(self.last) > 2 * EVERY {
+        if self.suspended
+            || (self.frames == 0 && now.saturating_duration_since(self.last) > 2 * EVERY)
+        {
+            self.suspended = false;
             self.since = now;
+            self.generated_before = crate::framegen::direct_generated_count();
             self.last = now;
             self.worst = 0.0;
             self.before = Counters::now();
@@ -2130,6 +2149,11 @@ impl Panel {
         let secs = elapsed.as_secs_f64().max(1e-4);
         let ms = secs * 1e3 / frames;
         let fps = 1e3 / ms.max(0.001);
+        let generated = crate::framegen::direct_generated_count();
+        let direct_present_fps = crate::framegen::direct().then(|| {
+            crate::framegen_rate::presented_fps(fps, self.generated_before, generated, secs)
+        });
+        self.generated_before = generated;
 
         let counters = Counters::now();
         let c = counters.since(self.before, frames);
@@ -2181,6 +2205,7 @@ impl Panel {
 
         self.snapshot = Some(Snapshot {
             fps,
+            direct_present_fps,
             ms,
             low_1pct_fps,
             worst_ms: self.worst.max(ms),
@@ -2411,6 +2436,7 @@ mod tests {
             })
             .collect();
         Snapshot {
+            direct_present_fps: stress.then_some(18.8),
             fps: if stress { 9.4 } else { 7.8 },
             ms: if stress { 106.7 } else { 128.4 },
             low_1pct_fps: if stress { 4.1 } else { 8.3 },
