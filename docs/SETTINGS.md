@@ -127,3 +127,4 @@ mentioned in its header. Diagnostics settings are listed under
 | `LSFGVK_PROFILE=<profile>` | [lsfg-vk](https://lsfg-vk.dev) 2.x frame generation with that profile from its `conf.toml`. Off by default |
 | `LSFG_PROCESS=<entry>` | The equivalent for lsfg-vk 1.0 |
 | `VERBOSE=1` | Turns Wine, vkd3d-proton and DXVK log lines back on |
+| `VICTORY_KEEP_HOST_BUFFERS=1` | Host lists' and preludes' command allocators are kept instead of made anew every 60 s, and idle host lists are not let go for age, while the card's memory is within its budget: the driver's command memory (command and upload blocks, in the card's memory) stays at the largest a list recorded instead of being freed and grown back block by block, each free an unmap whose page-table update waits for all queued work. Off by default; the per-second "host command allocators a second" line counts what is made and let go |
