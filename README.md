@@ -168,6 +168,7 @@ mouse-lock keys, DualSense/DualShock details and controller settings are in
 `rt` runs with ray tracing on, `nort` with it off. `VICTORY_BENCH_MINUTES` sets
 the length: 1 to 240, default 5. The run uses Series X, FSR 4 Quality to
 3840x2160, no frame generation, intro skipped and the full panel.
+The `F1` menu's benchmark rows start the same run.
 
 Enter (and the first controller's A) is pressed once a second from 5 to 65
 seconds. The game closes after the requested time. For runs of 2 minutes or
