@@ -58,6 +58,27 @@ The launcher warns when GPU-accessible memory (GTT) is below 10240 MiB.
 hosts with 18 GiB or less. Below 12288 MiB available for the game, it may swap
 and stutter. A `systemd-inhibit sleep:idle` lock is held while the game runs.
 
+### 16 GB of RAM
+
+The title allocates a fixed amount of memory at start: about 12 GB on Series X
+and 7.8 GB on Series S, the same on every preset. Here it is pinned RAM unless
+it is paged to the card, so presets lower detail and card memory but not this.
+It fits in 16 GB, but tightly:
+
+- Raise the GPU's memory limit: `amdgpu.gttsize=11264 ttm.pages_limit=3145728`
+  on the kernel command line (the launcher warns below 10240 MiB).
+- Close what you can. Browsers and launchers come out of the same RAM.
+- **Series S is the more stable choice**: it fits with room to spare. It uses
+  the title's own upscaler and 1920x1080 output by default. Larger outputs stop
+  it while it starts, and render scales above 2/3 once gameplay starts.
+- **Series X needs `VICTORY_TILE_HEAP_MB=3977`.** Its streaming heap is
+  6236 MiB against Series S's 3977 MiB, and the title fills it once the world
+  loads. With Series S's size Series X fits, but it is still tighter and slower
+  than Series S, and it may stream more than the smaller heap holds. It is the
+  only profile with FSR 4 output and frame generation.
+- Frame generation and ray tracing add to memory use: turn them off first when
+  it is too tight.
+
 ## Configuration
 
 Put settings in `run.conf`, or after the mode:
