@@ -107,8 +107,10 @@ pub fn run(
     if execute && std::env::var("VICTORY_WARM").map_or(true, |v| v != "0") {
         victory_hle::known_pipelines::prepare_start()?;
     }
-    let image = if let Some(preset) = fsr {
-        let output = fsr_4k::requested_output()?;
+    let fsr = fsr
+        .map(|preset| fsr_4k::requested_output().map(|output| (preset, output)))
+        .transpose()?;
+    let image = if let Some((preset, output)) = fsr {
         fsr_4k::prepare_fsr(&mut prepared, preset, output)?;
         let dir = cfg.fidelityfx_dir.as_deref().context(
             "FSR requires amd_fidelityfx_upscaler_dx12.dll. Set VICTORY_FIDELITYFX_DIR or [paths].fidelityfx_dir to its folder.",
@@ -337,10 +339,14 @@ pub fn run(
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe {
-            if fsr.is_none() {
-                victory_loader::resolution::apply_asked(image.base(), size)
-            } else {
-                victory_loader::resolution::apply_ui_plane(image.base(), size, (3840, 2160))
+            match fsr {
+                None => victory_loader::resolution::apply_asked(image.base(), size),
+                Some((_, fsr_4k::STOCK_OUTPUT)) => {
+                    victory_loader::resolution::apply_ui_plane(image.base(), size, (3840, 2160))
+                }
+                Some(_) => {
+                    victory_loader::resolution::apply_prepared_ui_defaults(image.base(), size)
+                }
             }
         };
     }
