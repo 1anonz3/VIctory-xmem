@@ -610,7 +610,6 @@ struct Lower<'a> {
     data_phis: Vec<(V, usize, usize)>,
     read_phis: HashSet<Value>,
     params: HashMap<Value, (usize, u32)>,
-    user_data: Option<V>,
     user_reads: BTreeMap<u32, UserData>,
     half_views: std::collections::BTreeSet<(u8, u32)>,
     halves_only: std::collections::BTreeSet<(u8, u32)>,
@@ -2644,7 +2643,6 @@ impl<'a> Lower<'a> {
                 HashSet::new()
             },
             params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
-            user_data: None,
             user_reads: BTreeMap::new(),
             half_views: Default::default(),
             halves_only: Default::default(),
@@ -4071,7 +4069,7 @@ impl<'a> Lower<'a> {
                 dword,
             },
         );
-        Val::I32(self.user_at(index))
+        Val::I32(self.s.user_word(index))
     }
 
     /// The user-data index that is dword 0 of the host's user data: 0, or
@@ -4137,31 +4135,7 @@ impl<'a> Lower<'a> {
                 index
             }
         };
-        self.user_at(index)
-    }
-
-    /// User-data dword `index`, loaded in the entry block.
-    fn user_at(&mut self, index: u32) -> V {
-        self.s.user_data = self.s.user_data.max(index + 1);
-        let h = match self.user_data {
-            Some(h) => h,
-            None => {
-                let h = self.s.user_data_handle();
-                self.user_data = Some(h);
-                h
-            }
-        };
-        let entry = self.s.entry;
-        let row = self.s.m.i32(index / 4);
-        let r = self.s.op(
-            entry,
-            "cbufferLoadLegacy.i32",
-            Attr::ReadOnly,
-            self.s.t.cbuf_ret,
-            59,
-            &[h, row],
-        );
-        self.s.m.extract(entry, r, index % 4)
+        self.s.user_word(index)
     }
 
     /// Whether some instruction reads `v` as a number (or may, through a
@@ -4797,13 +4771,14 @@ impl<'a> Lower<'a> {
         self.s.m.mark_pure(entry);
         let (copy, start) = (self.s.m.extract(c, entry, 0), self.s.m.extract(c, entry, 1));
         let (number, start) = (self.as_int(copy), self.as_int(start));
-        let mask = k(self, !MEMORY_READ_ONLY);
-        let copy = self.s.m.bin(c, Bin::And, number, mask);
         // A page without a copy: its number, at a place by the number. In a
         // branch: the notes lie in the PC's memory, and a store there with
         // every node of every ray would be most of what a trace does.
         let zero = k(self, 0);
-        let mut missing = self.s.m.cmp(c, pred::EQ, copy, zero);
+        // The host encodes a bound slot as n + 1 even when it sets the
+        // read-only bit. Only an unbound entry has a zero first dword.
+        let empty = self.s.m.cmp(c, pred::EQ, number, zero);
+        let mut missing = empty;
         if let Some(g) = guard {
             missing = self.s.m.bin(c, Bin::And, missing, g);
         }
@@ -4838,12 +4813,15 @@ impl<'a> Lower<'a> {
         }
         self.end_guarded(noting, &[]);
         let c = self.cur;
-        self.page_there = Some(self.s.m.cmp(c, pred::NE, copy, zero));
+        let yes = self.s.m.bool(true);
+        self.page_there = Some(self.s.m.bin(c, Bin::Xor, empty, yes));
         let copy = if store {
-            let closed = self.s.m.cmp(c, pred::SLT, number, zero);
-            self.s.m.select(c, closed, zero, copy)
+            // The read-only bit is the sign bit. IMax selects the null
+            // slot for those pages and leaves every writable slot intact.
+            self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 37, &[number, zero])
         } else {
-            copy
+            let mask = k(self, !MEMORY_READ_ONLY);
+            self.s.m.bin(c, Bin::And, number, mask)
         };
         let base = self.host_word(RootType::Other(USER_MEMORY_BASE), 0, 0);
         let slot = self.s.m.bin(c, Bin::Add, base, copy);
@@ -5308,15 +5286,16 @@ impl<'a> Lower<'a> {
             l.i32_of(v)
         };
         let (mut lo, mut hi) = (word(self, 0)?, word(self, 1)?);
+        let user = self.s.user_handle();
         let mut nonuniform = !super::uniform_guest_loads()
-            || !self.s.m.uniform_user_address(lo, self.user_data)
-            || !self.s.m.uniform_user_address(hi, self.user_data);
+            || !self.s.m.uniform_user_address(lo, user)
+            || !self.s.m.uniform_user_address(hi, user);
         let c = self.cur;
         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
         if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
             // An offset register counts up from the address.
             let so = self.operand(inst, &soffset)?;
-            nonuniform = nonuniform || !self.s.m.uniform_user_address(so, self.user_data);
+            nonuniform = nonuniform || !self.s.m.uniform_user_address(so, user);
             let sum = self.s.m.bin(c, Bin::Add, lo, so);
             let carry = self.s.m.cmp(c, pred::IULT, sum, lo);
             let carry = self.s.m.cast(c, Cast::ZExt, carry, i32t);

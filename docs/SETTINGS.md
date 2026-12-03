@@ -50,6 +50,7 @@ choices or the accepted range.
 |---|---|---|---|
 | `VICTORY_BVH_BUILDER` | `1` | 0, 1 | Ray tracing; `0` turns it off |
 | `VICTORY_BVH_HARDWARE` | unset | 0, 1 | Ray tracing with the card's own node test; `0` runs without it |
+| `VICTORY_BVH_LOOKAHEAD` | `0` | 0, 1 | After serving shader faults, try to show up to four adjacent 4 MiB cells in existing in-place mirrors. Compare page faults, frame times and rendering against `0` |
 | `VICTORY_UNIFORM_GUEST_LOADS` | `0` | 0, 1 | Opt in to uniform descriptor selection for scalar guest loads with a proven dispatch-uniform address |
 | `VICTORY_AMBIENT_ALPHA` | `1` | 0, 0.5, 1, 2, 4 | Holds the light volume of indoor dust and particles to this multiple of the surrounding light. `0`: the title's own |
 | `VICTORY_PAGES` | unset | 0, 1 | `0`: no title-memory paging; memory stays where it starts (RAM or card) |
@@ -107,8 +108,14 @@ kept.
 | `VICTORY_SKIP_BINK` | unset | 1, all | `1`: skips one-time movies. `all`: also skips looping menu backgrounds, which stay dark |
 | `VICTORY_SKIP_INTRO` | unset | 0, 1 | Skips only the intro movie |
 | `VICTORY_WARM` | unset | 0, 1 | `0`: no pipeline preparation before start |
-| `VICTORY_WARM_JOBS` | unset | 1 to 64 | Pipeline preparation processes. Unset: two thirds of logical processors, at most 16, limited by memory |
+| `VICTORY_WARM_JOBS` | unset | 1 to 64 | Pipeline preparation processes. Unset: half the logical processors, at least 1 and at most 16, limited by memory |
 | `VICTORY_WARM_SYNC` | unset | 0, 1 | `1`: syncs each prepared pipeline file to disk (slower) |
+
+A preparation worker can use two CPU threads. Too many processes can stall
+preparation on some systems; if workers stop making progress, lower
+`VICTORY_WARM_JOBS` (for example, to 10). An explicit value overrides the CPU
+and memory limits of the default. For standalone `victory warm`, `--jobs`
+takes precedence over `VICTORY_WARM_JOBS`.
 
 ### Textures and glass
 

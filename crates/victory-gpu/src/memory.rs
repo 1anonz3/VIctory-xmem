@@ -133,6 +133,21 @@ const STRETCH: u64 = 128 << 20;
 const STRETCHES: usize = 1 << 10;
 const STRETCH_TOP: usize = COPIES as usize - 1 - card::LIMIT;
 const CELL: u64 = crate::um::CELL as u64 / PAGE;
+const LOOKAHEAD_CELLS: usize = 4;
+
+fn fault_lookahead() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_BVH_LOOKAHEAD"))
+}
+
+/// One following cell in the demand's existing mirror. The last directory
+/// entry is the empty sentinel for out-of-range addresses.
+fn following_cell(page: u64) -> Option<u64> {
+    let next = (page / CELL + 1) * CELL;
+    let stretch = STRETCH / PAGE;
+    (next < u64::from(MEMORY_PAGES) - 1 && page / stretch == next / stretch).then_some(next)
+}
+
 const WALKED: usize = 1 << 14;
 const WALKED_FOR: u64 = 900;
 
@@ -293,6 +308,7 @@ struct Stats {
     from: Option<(crate::clock::Instant, u64)>,
     uses: [u64; 2],
     faults: u64,
+    looked_ahead: u64,
     unknown: u64,
     back: u64,
     /// Pages looked at, bytes that changed, packed structures sent.
@@ -1126,6 +1142,9 @@ impl Memory {
         pages.sort_unstable();
         let mut made = 0;
         let all = faults_all();
+        let lookahead = fault_lookahead();
+        let mut next = [0; LOOKAHEAD_CELLS];
+        let mut chosen = 0;
         #[cfg(feature = "diagnostics")]
         let mut late: Vec<(u64, &'static str)> = Vec::new();
         for &page in &pages {
@@ -1176,6 +1195,14 @@ impl Memory {
                 continue;
             }
             if in_place() && self.put_in_place(page) {
+                if lookahead
+                    && chosen < next.len()
+                    && let Some(candidate) = following_cell(page)
+                    && !next[..chosen].contains(&candidate)
+                {
+                    next[chosen] = candidate;
+                    chosen += 1;
+                }
                 continue;
             }
             if made < FAULTS && self.faulted < all {
@@ -1189,6 +1216,18 @@ impl Memory {
             } else {
                 self.stats.left += 1;
             }
+        }
+        // Serve demand first. Require coverage on both sides of the cell
+        // boundary and use the usual per-page eligibility and publication
+        // rules. These entries alias existing memory in an existing mirror.
+        if lookahead {
+            let before = self.placed;
+            for &page in &next[..chosen] {
+                if self.copy_of(page).is_none() && crate::um::covers((page - 1) * PAGE, 2 * PAGE) {
+                    self.put_in_place(page);
+                }
+            }
+            self.stats.looked_ahead += self.placed - before;
         }
         self.stats.faults += pages.len() as u64;
         #[cfg(feature = "diagnostics")]
@@ -1383,6 +1422,12 @@ impl Memory {
                 self.stretches.len()
             );
         }
+        if fault_lookahead() && in_place() {
+            tracing::info!(
+                pages = s.looked_ahead,
+                "title memory by address: pages shown ahead of a fault"
+            );
+        }
         // Where the copies shaders walk lie: a read of the PC's memory
         // crosses the bus.
         let in_pc = |shadow: &Arc<Shadow>| {
@@ -1473,6 +1518,9 @@ fn close(entry: *mut u32, n: usize, offset: u64) {
 
 /// The offset first: a shader that sees the number sees it too.
 fn fill(entry: *mut u32, n: usize, offset: u64) {
+    // Shaders test the whole first dword for zero. A read-only entry
+    // must always carry a real slot in its low bits as well.
+    debug_assert!((n & !(MEMORY_READ_ONLY as usize)) < COPIES as usize);
     // SAFETY: an entry of the directory, under the mutex.
     unsafe {
         entry.add(1).write_volatile(offset as u32);
@@ -2016,6 +2064,43 @@ mod dump {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fault_lookahead_never_leaves_the_existing_mirror() {
+        let limit = u64::from(MEMORY_PAGES) - 1;
+        let stretch = STRETCH / PAGE;
+        for start in (0..limit).step_by(CELL as usize) {
+            let next = start + CELL;
+            let expected = (next < limit && !next.is_multiple_of(stretch)).then_some(next);
+            assert_eq!(following_cell(start), expected);
+            assert_eq!(following_cell((next - 1).min(limit - 1)), expected);
+        }
+    }
+
+    #[test]
+    fn directory_flags_keep_presence_separate_from_write_access() {
+        let outcomes = |number: u32| {
+            let masked = number & !MEMORY_READ_ONLY;
+            let written = if number & MEMORY_READ_ONLY == 0 { masked } else { 0 };
+            assert_eq!(number != 0, masked != 0);
+            assert_eq!((number as i32).max(0) as u32, written);
+            (masked, written)
+        };
+        assert_eq!(outcomes(0), (0, 0));
+        for n in 0..COPIES as usize {
+            for readonly in [false, true] {
+                let mut entry = [0; 2];
+                if readonly {
+                    close(entry.as_mut_ptr(), n, 0x10000);
+                } else {
+                    fill(entry.as_mut_ptr(), n, 0x10000);
+                }
+                let index = n as u32 + 1;
+                assert_eq!(outcomes(entry[0]), (index, if readonly { 0 } else { index }));
+                assert_eq!(entry[1], 0x10000);
+            }
+        }
+    }
 
     #[test]
     fn write_cursor_matches_binary_search_across_gaps() {
