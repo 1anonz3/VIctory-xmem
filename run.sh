@@ -190,18 +190,24 @@ fi
 # memory and the whole desktop stops, compositor included (play-20261202-112510
 # and -120422: 7757 MB in use while booting, then eDP-1, plasmashell and our
 # threads blocked in ttm_global_swapout; a restart of the machine each time).
-# So the run is killed short of the limit: at 85 percent of it on hosts of
-# 16 GiB or less, where it is within reach (the hosts KEEP_FREE's default is
-# for); GPU_GUARD_PERCENT sets the line anywhere, 0 turns it off.
+# So a play run is killed short of the limit when asked: VICTORY_GPU_GUARD=1
+# (or its Steam Deck name, VICTORY_STEAMDECK=1), at 85 percent of the limit by
+# default. Off by default: on a host whose driver limit is low this stops runs
+# that would still have fitted. VICTORY_GPU_GUARD_PERCENT sets the line;
+# GPU_GUARD_PERCENT still overrides it for local testing, 0 turns it off.
 gpu=
 for dev in /sys/class/drm/card*/device; do
   if [ "$(cat "$dev/vendor" 2>/dev/null)" = 0x1002 ] && [ -r "$dev/mem_info_gtt_used" ]; then gpu=$dev; break; fi
 done
-guard=${GPU_GUARD_PERCENT:-$(( total <= 18432 ? 85 : 0 ))}
-if [ -n "$gpu" ] && (( guard > 0 )); then
+guard=0
+if [ "${VICTORY_GPU_GUARD:-0}" = 1 ] || [ "${VICTORY_STEAMDECK:-0}" = 1 ]; then
+  guard=${VICTORY_GPU_GUARD_PERCENT:-85}
+fi
+guard=${GPU_GUARD_PERCENT:-$guard}
+if [ "$mode" = play ] && [ -n "$gpu" ] && (( guard > 0 )); then
   gtt=$(( $(cat "$gpu/mem_info_gtt_total") >> 20 ))
   stop_at=$(( gtt * guard / 100 ))
-  if [ "$mode" = play ] && (( gtt < ${WANT_GPU_RAM:-10240} )); then
+  if (( gtt < ${WANT_GPU_RAM:-10240} )); then
     echo "warning: the kernel gives the card's driver $gtt MiB of this PC's RAM; the title held 7757 MiB of it while still booting."
     echo "         The run is stopped at $stop_at MiB, before the desktop freezes. More needs a higher amdgpu.gttsize and ttm pages limit."
   fi
@@ -212,9 +218,9 @@ if [ -n "$gpu" ] && (( guard > 0 )); then
   fi
   # With a higher limit the card's driver can hold most of the PC's RAM, and
   # what is left runs out instead: the run is also killed when everything
-  # stood still for memory for RAM_GUARD_STALL percent of the last 10 s
-  # (/proc/pressure/memory, "full"; 0 turns this off).
-  stall=${RAM_GUARD_STALL:-40}
+  # stood still for memory for VICTORY_RAM_GUARD_STALL percent of the last
+  # 10 s (/proc/pressure/memory, "full"; 0 turns this off).
+  stall=${VICTORY_RAM_GUARD_STALL:-${RAM_GUARD_STALL:-40}}
   psi=${PSI_FILE:-/proc/pressure/memory}
   (
     why=
