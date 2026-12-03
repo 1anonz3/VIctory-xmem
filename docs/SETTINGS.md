@@ -54,7 +54,7 @@ choices or the accepted range.
 | `VICTORY_PAGE_PASS_MS` | `400` | 200, 400, 800 | Paging interval in ms |
 | `VICTORY_PAGE_MOVE_MB` | `32` | 16, 32, 64, 128 | Paging pass budget in MiB |
 | `VICTORY_PAGE_ADAPTIVE` | unset | 0, 1 | Adjusts the paging budget using migration time and present intervals |
-| `VICTORY_CLUSTER_GUEST_LOADS` | `0` | 0, 1 | Opt in to grouping adjacent global loads with a shared guard and a proven common directory page |
+| `VICTORY_CLUSTER_GUEST_LOADS` | `0` | 0, 1 | Opt in to grouping up to eight consecutive global loads with a shared, available guard and a proven common directory page |
 | `VICTORY_POOL_MOVE` | unset | 0, 1 | Drains occupied texture blocks under VRAM pressure |
 | `VICTORY_CARD_PULL` | unset | 0, 1 | How title memory on the card is read (details below) |
 | `VICTORY_PAGES_SEEN` | unset | 0, 1 | Also moves pages that were shown but never read hot to the GPU. Off by default because they filled VRAM at 8 MB/s (empirical) |
