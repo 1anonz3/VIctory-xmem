@@ -1226,7 +1226,7 @@ impl Presentation {
             let id = ml_provider(self.api.query, device.as_raw());
             if id.is_none() {
                 ml_unavailable(
-                    "the device offers none; the prefix must report Windows 11 (./setup.sh win11)",
+                    "the device offers none; the prefix must report Windows 11 (./setup.sh win11) and amdxc64.dll must have MLFG support (./setup.sh fsr4 with GE-Proton 11, Proton-EM or proton-cachyos)",
                 );
             }
             id
