@@ -76,6 +76,7 @@ Precedence, from lowest to highest:
 3. `NAME=value` arguments after the mode
 
 `F1` opens the in-game menu. It is on by default; `VICTORY_MENU=0` disables it.
+In it, `F10` saves and restarts the game.
 The menu edits `run.conf` directly, keeps comments and unknown lines, and saves
 at once. Changes apply at the next start, except `VICTORY_PANEL`, which applies
 immediately. Choosing a preset writes its name and clears explicit overrides
