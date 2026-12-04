@@ -261,6 +261,7 @@ impl<const TRACK_USED: bool> ExprTable<TRACK_USED> {
     fn remove(&mut self, hash: u64, inst: u32, raw_srv: bool, region: usize) {
         debug_assert!(!TRACK_USED);
         if self.slots.is_empty() {
+            debug_assert!(false, "removing an expression from an empty table");
             return;
         }
         let mask = self.slots.len() - 1;
@@ -268,6 +269,7 @@ impl<const TRACK_USED: bool> ExprTable<TRACK_USED> {
         loop {
             let s = self.slots[i];
             if s.inst == u32::MAX {
+                debug_assert!(false, "expression trail entry missing from table");
                 return;
             }
             if s.hash == hash
@@ -1003,6 +1005,7 @@ impl Module {
 
     fn key_hash(&self, func_flags: &[u8], i: u32, raw_srv: bool, region: usize) -> Option<u64> {
         let inst = &self.insts[i as usize];
+        // Region participates only for raw SRVs; remove() and key_eq() ignore it otherwise.
         if raw_srv {
             let Op::Call(f, args) = &inst.op else {
                 return None;
