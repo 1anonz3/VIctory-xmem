@@ -44,6 +44,8 @@ choices or the accepted range.
 | `VICTORY_HAPTICS_GAIN_DB` | `8` | 0, 4, 8, 12, 14 | DualSense haptics gain in dB |
 | `MUTE` | unset | 0, 1 | `1`: no sound |
 
+The audio coprocessor's convolutions (reverbs) are not computed. A convolution whose impulse response has at least 98% of its energy in its first ~64 ms (a speaker filter, such as the phone) passes its input through; room reverbs give silence, so rooms sound dry. The log line "audio DSP stream shape first activated" appears once for each response shape, with `passes` and `early_share` (that energy share).
+
 ### Ray tracing, memory and paging
 
 | Setting | Default | Values | Effect |

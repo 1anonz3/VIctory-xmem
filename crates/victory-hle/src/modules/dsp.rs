@@ -46,11 +46,16 @@ const BLOCK_FLOATS: usize = 2048;
 const EARLY_BLOCKS: usize = 3;
 /// First word of the trailing block that is not a partition.
 const FOOTER_MAGIC: u32 = 0xFFFF_ACE1;
+/// The most floats of a response that are read: the title's largest has
+/// 243712 (119 blocks).
+const MAX_IR_FLOATS: u32 = 0x8_0000;
 
 /// The share of a response's energy in its first [`EARLY_BLOCKS`] blocks,
 /// the trailing footer block left out. Each block holds the spectrum of one
 /// partition, so its energy is that partition's (Parseval), whatever the
 /// bin order. `None` when there is nothing to measure or it is not finite.
+/// Only whole blocks count: a response shorter than one block, or a lone
+/// footer, gives `None` (no pass). [`response_of`] gives only whole blocks.
 fn early_share(response: &[f32]) -> Option<f32> {
     let mut blocks = response.len() / BLOCK_FLOATS;
     if blocks > 0 && response[(blocks - 1) * BLOCK_FLOATS].to_bits() == FOOTER_MAGIC {
@@ -82,10 +87,17 @@ fn passes(kind: u32, response: &[f32]) -> (bool, Option<f32>) {
     (share.is_some_and(|s| s >= PASS_EARLY_SHARE), share)
 }
 
-/// The response a description names, empty when it names none.
+/// The response a description names, empty when it names none or one that
+/// is not whole blocks or is larger than [`MAX_IR_FLOATS`]: the size comes
+/// from the title's description, so it bounds the read. Activation does not
+/// refuse such a response (it never did): it only does not pass.
 fn response_of(desc: &StreamDesc) -> &[f32] {
     let (ir, ir_floats) = (desc.ir, desc.ir_floats);
-    if ir.is_null() || ir_floats == 0 {
+    if ir.is_null()
+        || ir_floats == 0
+        || ir_floats > MAX_IR_FLOATS
+        || ir_floats as usize % BLOCK_FLOATS != 0
+    {
         &[]
     } else {
         // SAFETY: the title's description names `ir_floats` floats at `ir`,
@@ -380,6 +392,24 @@ mod tests {
         // Nothing to measure, or not a convolution: no pass.
         assert!(!passes(CONVOLUTION, &[]).0);
         assert!(!passes(2, &speaker).0);
+    }
+
+    #[test]
+    fn a_response_is_read_only_within_its_bounds() {
+        let ir = vec![1f32; BLOCK_FLOATS];
+        let desc = |ir_floats| StreamDesc {
+            kind: CONVOLUTION,
+            options: 0,
+            frames: 0x400,
+            channels: 1,
+            ir_floats,
+            ir: ir.as_ptr(),
+        };
+        assert_eq!(response_of(&desc(BLOCK_FLOATS as u32)).len(), BLOCK_FLOATS);
+        // Past the bound, or not whole blocks: nothing is read.
+        assert!(response_of(&desc(u32::MAX)).is_empty());
+        assert!(response_of(&desc(MAX_IR_FLOATS + BLOCK_FLOATS as u32)).is_empty());
+        assert!(response_of(&desc(BLOCK_FLOATS as u32 - 1)).is_empty());
     }
 
     #[test]
