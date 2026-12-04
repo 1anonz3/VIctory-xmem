@@ -19,7 +19,8 @@ body:
     id: version
     attributes:
       label: Version
-      description: "Output of: git log -1 --format='%h (%cs)'"
+      description: "Output of: git log -1 --format='%h (%cs)'. No git or no clone (a ZIP or a build from someone else)? Write where you got it and the date."
+      placeholder: "1152b9c (2026-12-03), or: ZIP of main, downloaded 2026-12-03"
     validations:
       required: true
 
@@ -30,6 +31,7 @@ body:
       description: |
         Run this and paste the output:
         `lspci | grep -E 'VGA|3D'; grep -m1 'model name' /proc/cpuinfo; free -h; uname -r; grep PRETTY_NAME /etc/os-release`
+        If `lspci` is not available, run the rest and type your graphics card's name.
       render: text
     validations:
       required: true
@@ -63,5 +65,5 @@ body:
     attributes:
       label: Kernel log (crashes, freezes, "device removed")
       description: |
-        Output of `journalctl -k -b | grep -i amdgpu | tail -60`. If you had to reboot, use `-b -1`.
+        If available: output of `journalctl -k -b | grep -i amdgpu | tail -60`. If you had to reboot, use `-b -1`.
       render: text
