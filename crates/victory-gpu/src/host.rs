@@ -2474,7 +2474,9 @@ fn landable(line: &[Option<u64>], completed: u64) -> usize {
 
 #[cfg(test)]
 mod relay_tests {
-    use super::{LATE_MOST, LATE_MOST_MAX, LATE_MOST_MIN, landable, parse_late_most};
+    use super::{
+        LATE_MOST, LATE_MOST_MAX, LATE_MOST_MIN, LateMostParse, landable, parse_late_most,
+    };
 
     /// Two flights and what follows each: nothing of the second lands
     /// before the card has run it, and nothing behind a flight lands
@@ -2498,23 +2500,56 @@ mod relay_tests {
 
     #[test]
     fn parse_late_most_handles_bounds_and_invalid_values() {
-        assert_eq!(parse_late_most(None), (LATE_MOST, true));
-        assert_eq!(parse_late_most(Some("")), (LATE_MOST, true));
-        assert_eq!(parse_late_most(Some("   ")), (LATE_MOST, true));
-        assert_eq!(parse_late_most(Some("0")), (LATE_MOST_MIN, true));
-        assert_eq!(parse_late_most(Some("1")), (LATE_MOST_MIN, true));
-        assert_eq!(parse_late_most(Some("63")), (LATE_MOST_MIN, true));
-        assert_eq!(parse_late_most(Some("64")), (64, true));
-        assert_eq!(parse_late_most(Some(" 512 ")), (512, true));
-        assert_eq!(parse_late_most(Some("513")), (LATE_MOST_MAX, true));
-        assert_eq!(parse_late_most(Some("2048")), (LATE_MOST_MAX, true));
-        assert_eq!(parse_late_most(Some("abc")), (LATE_MOST, false));
-        assert_eq!(parse_late_most(Some("-1")), (LATE_MOST, false));
-        assert_eq!(parse_late_most(Some("0x200")), (LATE_MOST, false));
-        assert_eq!(parse_late_most(Some("512.0")), (LATE_MOST, false));
+        assert_eq!(parse_late_most(None), (LATE_MOST, LateMostParse::Default));
+        assert_eq!(
+            parse_late_most(Some("")),
+            (LATE_MOST, LateMostParse::Default)
+        );
+        assert_eq!(
+            parse_late_most(Some("   ")),
+            (LATE_MOST, LateMostParse::Default)
+        );
+        assert_eq!(
+            parse_late_most(Some("0")),
+            (LATE_MOST_MIN, LateMostParse::Clamped { asked: 0 })
+        );
+        assert_eq!(
+            parse_late_most(Some("1")),
+            (LATE_MOST_MIN, LateMostParse::Clamped { asked: 1 })
+        );
+        assert_eq!(
+            parse_late_most(Some("63")),
+            (LATE_MOST_MIN, LateMostParse::Clamped { asked: 63 })
+        );
+        assert_eq!(parse_late_most(Some("64")), (64, LateMostParse::Exact));
+        assert_eq!(parse_late_most(Some(" 512 ")), (512, LateMostParse::Exact));
+        assert_eq!(
+            parse_late_most(Some("513")),
+            (LATE_MOST_MAX, LateMostParse::Clamped { asked: 513 })
+        );
+        assert_eq!(
+            parse_late_most(Some("2048")),
+            (LATE_MOST_MAX, LateMostParse::Clamped { asked: 2048 })
+        );
+        assert_eq!(
+            parse_late_most(Some("abc")),
+            (LATE_MOST, LateMostParse::Invalid)
+        );
+        assert_eq!(
+            parse_late_most(Some("-1")),
+            (LATE_MOST, LateMostParse::Invalid)
+        );
+        assert_eq!(
+            parse_late_most(Some("0x200")),
+            (LATE_MOST, LateMostParse::Invalid)
+        );
+        assert_eq!(
+            parse_late_most(Some("512.0")),
+            (LATE_MOST, LateMostParse::Invalid)
+        );
         assert_eq!(
             parse_late_most(Some("99999999999999999999999999")),
-            (LATE_MOST, false)
+            (LATE_MOST, LateMostParse::Invalid)
         );
     }
 }
@@ -2524,21 +2559,40 @@ mod relay_tests {
 /// a frame's lists held all at once ran the slots out before (run 45).
 const LATE_MOST: usize = 256;
 const LATE_MOST_MIN: usize = 64;
-/// Bounded by `crate::list::IDLE_MOST.0` (512 idle host lists) so a full settle
-/// does not drop and churn host lists, and keeps dynamic descriptor slot usage
-/// bounded on `PORTABLE_VIEWS` hosts.
+/// Bounded by [`crate::list::IDLE_MOST`]'s list count (512 idle host lists) so
+/// a full settle does not drop and churn host lists, and keeps dynamic
+/// descriptor slot usage bounded on `PORTABLE_VIEWS` hosts.
 const LATE_MOST_MAX: usize = 512;
+const _: () = assert!(LATE_MOST_MIN <= LATE_MOST && LATE_MOST <= LATE_MOST_MAX);
+const _: () = assert!(LATE_MOST_MAX <= crate::list::IDLE_MOST.0);
 
-/// Parses `VICTORY_LATE_MOST` into `(limit, valid)`. Unset or empty uses
-/// [`LATE_MOST`] without warning; unparseable values fall back to [`LATE_MOST`]
-/// with `valid = false`.
-fn parse_late_most(raw: Option<&str>) -> (usize, bool) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LateMostParse {
+    /// Unset or empty: using [`LATE_MOST`].
+    Default,
+    /// Parsed and already within [`LATE_MOST_MIN`]..=[`LATE_MOST_MAX`].
+    Exact,
+    /// Parsed, but outside the allowed range and clamped to the returned limit.
+    Clamped { asked: usize },
+    /// Could not be parsed as a `usize`: fell back to [`LATE_MOST`].
+    Invalid,
+}
+
+/// Parses `VICTORY_LATE_MOST` into `(limit, status)`.
+fn parse_late_most(raw: Option<&str>) -> (usize, LateMostParse) {
     let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return (LATE_MOST, true);
+        return (LATE_MOST, LateMostParse::Default);
     };
     match trimmed.parse::<usize>() {
-        Ok(n) => (n.clamp(LATE_MOST_MIN, LATE_MOST_MAX), true),
-        Err(_) => (LATE_MOST, false),
+        Ok(asked) => {
+            let clamped = asked.clamp(LATE_MOST_MIN, LATE_MOST_MAX);
+            if clamped == asked {
+                (clamped, LateMostParse::Exact)
+            } else {
+                (clamped, LateMostParse::Clamped { asked })
+            }
+        }
+        Err(_) => (LATE_MOST, LateMostParse::Invalid),
     }
 }
 
@@ -2548,15 +2602,27 @@ fn late_most() -> usize {
     static MOST: OnceLock<usize> = OnceLock::new();
     *MOST.get_or_init(|| {
         let raw = std::env::var("VICTORY_LATE_MOST").ok();
-        let (limit, valid) = parse_late_most(raw.as_deref());
-        if !valid {
-            tracing::warn!(
-                value = raw.as_deref().unwrap_or(""),
-                default = LATE_MOST,
-                min = LATE_MOST_MIN,
-                max = LATE_MOST_MAX,
-                "VICTORY_LATE_MOST could not be parsed; using default"
-            );
+        let (limit, status) = parse_late_most(raw.as_deref());
+        match status {
+            LateMostParse::Default | LateMostParse::Exact => {}
+            LateMostParse::Clamped { asked } => {
+                tracing::warn!(
+                    asked,
+                    using = limit,
+                    min = LATE_MOST_MIN,
+                    max = LATE_MOST_MAX,
+                    "VICTORY_LATE_MOST out of range; clamping"
+                );
+            }
+            LateMostParse::Invalid => {
+                tracing::warn!(
+                    value = raw.as_deref().unwrap_or(""),
+                    default = LATE_MOST,
+                    min = LATE_MOST_MIN,
+                    max = LATE_MOST_MAX,
+                    "VICTORY_LATE_MOST could not be parsed; using default"
+                );
+            }
         }
         limit
     })
