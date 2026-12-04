@@ -73,7 +73,9 @@ fn gamertag() -> &'static str {
             Some(name) => name.to_owned(),
             None => {
                 if value.as_deref().is_some_and(|v| !v.trim().is_empty()) {
-                    tracing::warn!("VICTORY_GAMERTAG must contain 1-15 printable ASCII bytes; using Player");
+                    tracing::warn!(
+                        "VICTORY_GAMERTAG must contain 1-15 printable ASCII bytes; using Player"
+                    );
                 }
                 GAMERTAG.to_owned()
             }
@@ -363,14 +365,66 @@ mod tests {
 
     #[test]
     fn configured_name_is_returned_for_each_gamertag_component() {
-        let Ok(expected) = std::env::var("VICTORY_GAMERTAG") else { return };
-        if parse_gamertag(Some(&expected)).is_none() { return; }
-        for (component, want) in [(0, expected.trim()), (1, expected.trim()), (2, ""), (3, expected.trim())] {
-            let mut out = [0u8; 64];
-            let mut used = 0;
-            assert_eq!(get_gamertag(&OBJECT, std::ptr::null(), component, out.len(), out.as_mut_ptr(), &mut used), S_OK);
-            assert_eq!(&out[..used - 1], want.as_bytes());
-            assert_eq!(out[used - 1], 0);
+        const CHILD: &str = "VICTORY_GAMERTAG_TEST_CHILD";
+        if let Ok(expected) = std::env::var(CHILD) {
+            type Gamertag =
+                extern "system" fn(This, Handle, u32, usize, *mut u8, *mut usize) -> HRESULT;
+            for (object, at) in [(&GAMERTAG_OBJECT, 0x18), (&OBJECT, 0x78)] {
+                let get = slot::<Gamertag>(object, at);
+                for component in 0..4 {
+                    let want = if component == 2 {
+                        ""
+                    } else {
+                        expected.as_str()
+                    };
+                    let mut out = [0xffu8; 16];
+                    let mut used = 0;
+                    assert_eq!(
+                        get(
+                            &OBJECT,
+                            std::ptr::null(),
+                            component,
+                            out.len(),
+                            out.as_mut_ptr(),
+                            &mut used
+                        ),
+                        S_OK
+                    );
+                    assert_eq!(used, want.len() + 1);
+                    assert_eq!(&out[..used - 1], want.as_bytes());
+                    assert_eq!(out[used - 1], 0);
+                }
+            }
+            return;
+        }
+        for (input, expected) in [
+            (None, "Player"),
+            (Some(""), "Player"),
+            (Some("1234567890123456"), "Player"),
+            (Some("名字"), "Player"),
+            (Some("Bowes 123"), "Bowes 123"),
+            (Some("123456789012345"), "123456789012345"),
+        ] {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command.args(["--exact", "modules::xuser::tests::configured_name_is_returned_for_each_gamertag_component", "--nocapture"])
+                .env(CHILD, expected);
+            if let Some(value) = input {
+                command.env("VICTORY_GAMERTAG", value);
+            } else {
+                command.env_remove("VICTORY_GAMERTAG");
+            }
+            let output = command
+                .output()
+                .expect("start isolated gamertag test process");
+            assert!(
+                output.status.success(),
+                "input {input:?}: status {}
+stdout: {}
+stderr: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
         }
     }
 
@@ -381,14 +435,20 @@ mod tests {
         let this: This = &OBJECT;
         let user = std::ptr::null();
         // Classic, modern, modern suffix, unique modern; through both slots.
-        let expected: [&[u8]; 4] = [b"Player\0", b"Player\0", b"\0", b"Player\0"];
+        let actual = gamertag();
+        let expected = [actual, actual, "", actual];
         for (object, at) in [(&GAMERTAG_OBJECT, 0x18), (&OBJECT, 0x78)] {
             let get = slot::<Gamertag>(object, at);
             for (component, expected) in (0..).zip(expected) {
                 let (mut name, mut used) = ([0xff_u8; 16], 0);
                 let hr = get(this, user, component, 16, name.as_mut_ptr(), &mut used);
                 assert_eq!(hr, S_OK);
-                assert_eq!(&name[..used], expected, "component {component}");
+                assert_eq!(
+                    &name[..used - 1],
+                    expected.as_bytes(),
+                    "component {component}"
+                );
+                assert_eq!(name[used - 1], 0);
             }
         }
     }
@@ -423,9 +483,10 @@ mod tests {
         let mut used = 0;
         let get = slot::<Gamertag>(&GAMERTAG_OBJECT, 0x18);
         assert_eq!(get(this, handle, 0, 16, name.as_mut_ptr(), &mut used), S_OK);
-        assert_eq!(&name[..used], b"Player\0");
+        assert_eq!(&name[..used - 1], gamertag().as_bytes());
+        assert_eq!(name[used - 1], 0);
         assert_eq!(
-            get(this, handle, 0, 2, name.as_mut_ptr(), &mut used),
+            get(this, handle, 0, 0, name.as_mut_ptr(), &mut used),
             E_NOT_SUFFICIENT_BUFFER
         );
 
