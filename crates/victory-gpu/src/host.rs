@@ -362,11 +362,30 @@ fn sweep_steps(all: bool) {
         && !LAP_TURN.fetch_xor(true, Ordering::Relaxed)
     {
         STEP_AT.store(now, Ordering::Relaxed);
+        // The rotation's own turn for this step counts from here too, so
+        // that it does not look again a fifth of a second later.
+        LAST[STEPS - 1].store(now, Ordering::Relaxed);
         let began = crate::clock::Instant::now();
         let _span = crate::timeline::span(NAMES[STEPS - 1]);
         crate::resource::let_go_idle();
         sweep_step_timed(NAMES[STEPS - 1], began.elapsed());
         return;
+    }
+    // After a drain made for the sweep (`all`) an open lap is carried to
+    // its end at once: the card waits anyway, and a slice per drain (one
+    // every 1.5 s) would leave textures unlet go for minutes. Bounded, in
+    // case the members keep coming.
+    if all && crate::resource::lap_open() {
+        LAST[STEPS - 1].store(now, Ordering::Relaxed);
+        let began = crate::clock::Instant::now();
+        let _span = crate::timeline::span(NAMES[STEPS - 1]);
+        for _ in 0..64 {
+            crate::resource::let_go_idle();
+            if !crate::resource::lap_open() {
+                break;
+            }
+        }
+        sweep_step_timed(NAMES[STEPS - 1], began.elapsed());
     }
     for _ in 0..STEPS {
         let step = NEXT.load(Ordering::Relaxed) % STEPS;
