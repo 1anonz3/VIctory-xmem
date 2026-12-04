@@ -2193,6 +2193,7 @@ fn guard_shared(
             let mut claims = Claims::wait_for(&[block]);
             if g.protected.contains(block)
                 && !g.clean.contains(block)
+                && cleanable(block)
                 && cover(&g, block, block + 1, Some(&mut claims))
             {
                 g.clean.insert(block);
@@ -2296,6 +2297,13 @@ pub(crate) const MANY_VIEWS: usize = 64;
 pub(crate) static ALIASES: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// A block may be told clean only where every other view of its page can be
+/// made read-only: [`elsewhere`] leaves out pages shown in more than
+/// `MANY_VIEWS` views, so a block of one of those is never clean.
+fn cleanable(block: usize) -> bool {
+    !crate::inplace::shown_in_many_views(block * BLOCK)
+}
+
 /// Of the blocks `[from, to)`, which are read-only by our hand where they
 /// can be: every other view of their pages is made read-only too. Where one
 /// cannot be (the kernel writes through it now, or the runtime is changing
@@ -2307,6 +2315,15 @@ pub(crate) static ALIASES: [std::sync::atomic::AtomicU64; 3] =
 /// have now; a view whose block's claim cannot be had is not covered.
 fn cover(g: &Guards, from: usize, to: usize, mut claims: Option<&mut Claims>) -> bool {
     let mut all = true;
+    // Every caller gets this, not only the one that inserts the bit: a page
+    // with more views than `MANY_VIEWS` is not one `elsewhere` walks, so the
+    // loop below finds nothing to do and the bit a `protect` path set stays.
+    for block in from..to {
+        if !cleanable(block) {
+            all = false;
+            g.clean.remove(block);
+        }
+    }
     for (page, others) in elsewhere(from * BLOCK, (to - from) * BLOCK) {
         let block = page / BLOCK;
         if !g.protected.contains(block) {
@@ -4240,10 +4257,30 @@ mod tests {
             crate::inplace::title_memory_view(filler + n * BLOCK, BLOCK, section, 0);
         }
         assert_eq!(guard(one, one + BLOCK), Some(vec![one / PAGE]));
+        assert!(
+            !guards().clean.contains(one / BLOCK),
+            "its other views stay writable, so it is not covered and not clean"
+        );
         assert!(writable(two), "another view of it is left alone");
         // SAFETY: the guarded view, opened by the handler.
         unsafe { ((one + 8) as *mut u8).write(1) };
         assert_eq!(guard(one, one + BLOCK), Some(vec![one / PAGE]));
+        title_memory_remapped(filler, MANY_VIEWS * BLOCK);
+        drop_views(section, &[one, two], BLOCK);
+    }
+
+    /// A page shown in more than `MANY_VIEWS` views is not cleanable: its
+    /// other views are left writable, so [`cover`] cannot cover it and a
+    /// block of it must never be told clean.
+    #[test]
+    fn a_page_of_many_views_is_not_cleanable() {
+        let (section, one, two) = two_views(BLOCK);
+        assert!(cleanable(one / BLOCK), "two views: coverable");
+        let filler = one + (1 << 45);
+        for n in 0..MANY_VIEWS {
+            crate::inplace::title_memory_view(filler + n * BLOCK, BLOCK, section, 0);
+        }
+        assert!(!cleanable(one / BLOCK), "66 views: not coverable");
         title_memory_remapped(filler, MANY_VIEWS * BLOCK);
         drop_views(section, &[one, two], BLOCK);
     }
