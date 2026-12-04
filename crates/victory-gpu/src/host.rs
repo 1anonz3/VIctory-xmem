@@ -4592,10 +4592,7 @@ impl Host {
         // sweep waits for a submission that finds none in the air: there is
         // one at every present).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if !behind {
-            sweep();
-            SWEPT.store(now_ms(), Ordering::Relaxed);
-        } else if !sweep_settles() {
+        if !behind || !sweep_settles() {
             // Behind flights as well: all the sweep lets go of goes by
             // `retire` (shadow windows, host copies, the pools' blocks), which
             // waits for every submission begun or in the line to finish, and
