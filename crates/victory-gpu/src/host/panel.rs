@@ -956,9 +956,17 @@ fn font_for_advance(dc: HDC, face: PCWSTR, advance: i32) -> (HFONT, i32, i32) {
     tried.expect("one font was made")
 }
 
-/// Head box width in units: fits "999.9 FPS  9999.9 ms" in the head font.
-const HEAD_W: i32 = 156;
+/// Default badge position; longer frame-rate heads move it right.
 const BADGE_X: i32 = 171;
+
+fn head_text(fps: f64, ms: f64, total: Option<f64>, mode: u8) -> String {
+    match (mode == MODE_FPS, total) {
+        (true, Some(total)) => format!("{fps:.1}>{total:.1} FPS"),
+        (true, None) => format!("{fps:5.1} FPS"),
+        (false, Some(total)) => format!("{fps:.1}>{total:.1} FPS {ms:.1} ms"),
+        (false, None) => format!("{fps:5.1} FPS  {ms:5.1} ms"),
+    }
+}
 
 impl GdiSurface {
     fn new(wide: u32, tall: u32, advance: i32) -> Option<Self> {
@@ -1150,19 +1158,15 @@ impl GdiSurface {
             COL_BG,
         );
 
+        let head = head_text(s.fps, s.ms, s.direct_present_fps, mode);
         if mode == MODE_FPS {
-            let head = s.direct_present_fps.map_or_else(
-                || format!("{:5.1} FPS", s.fps),
-                |total| format!("{:.1}>{:.1} FPS", s.fps, total),
-            );
             self.text(self.font_head, 9, 6, self.wide - 18, &head, fps_col(s.fps));
             return;
         }
-        let head = s.direct_present_fps.map_or_else(
-            || format!("{:5.1} FPS  {:5.1} ms", s.fps, s.ms),
-            |total| format!("{:.1}>{:.1} FPS", s.fps, total),
-        );
-        self.text(self.font_head, 9, 6, HEAD_W, &head, fps_col(s.fps));
+        // Let the paired rate and frame time grow before the badge, so longer
+        // values do not lose the frame time to an ellipsis.
+        let head_width = self.text(self.font_head, 9, 6, self.wide - 30, &head, fps_col(s.fps));
+        let badge_x = (9 + head_width + 6).max(BADGE_X);
         // The size the title renders at, the output size, and what scales it;
         // just the size when it renders at the output size.
         let sizes = |upscaler: &str| {
@@ -1191,9 +1195,9 @@ impl GdiSurface {
         };
         self.text(
             self.font_bold,
-            BADGE_X,
+            badge_x,
             7,
-            self.wide - BADGE_X - 9,
+            self.wide - badge_x - 9,
             &badge,
             COL_CYAN,
         );
@@ -2150,9 +2154,13 @@ impl Panel {
         let ms = secs * 1e3 / frames;
         let fps = 1e3 / ms.max(0.001);
         let generated = crate::framegen::direct_generated_count();
-        let direct_present_fps = crate::framegen::direct().then(|| {
-            crate::framegen_rate::presented_fps(fps, self.generated_before, generated, secs)
-        });
+        let direct_present_fps = crate::framegen_rate::sampled_present_fps(
+            crate::framegen::direct(),
+            fps,
+            self.generated_before,
+            generated,
+            secs,
+        );
         self.generated_before = generated;
 
         let counters = Counters::now();
@@ -2418,6 +2426,24 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn head_preserves_frame_time_and_fps_only_stays_compact() {
+        assert_eq!(
+            head_text(25.0, 40.0, Some(50.0), MODE_FULL),
+            "25.0>50.0 FPS 40.0 ms"
+        );
+        assert_eq!(
+            head_text(25.0, 40.0, Some(50.0), MODE_COMPACT),
+            "25.0>50.0 FPS 40.0 ms"
+        );
+        assert_eq!(head_text(25.0, 40.0, Some(50.0), MODE_FPS), "25.0>50.0 FPS");
+        assert_eq!(
+            head_text(30.0, 33.3, None, MODE_FULL),
+            " 30.0 FPS   33.3 ms"
+        );
+        assert_eq!(head_text(30.0, 33.3, None, MODE_FPS), " 30.0 FPS");
+    }
 
     fn sample(stress: bool) -> Snapshot {
         let g = |v: f64| (v * (1u64 << 30) as f64) as u64;
