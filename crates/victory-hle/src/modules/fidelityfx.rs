@@ -408,11 +408,21 @@ const AUTO_EXPOSURE: u32 = 0x20;
 fn without_auto_exposure() -> bool {
     static OFF: OnceLock<bool> = OnceLock::new();
     *OFF.get_or_init(|| {
-        let off = std::env::var("VICTORY_FSR_AUTO_EXPOSURE").is_ok_and(|v| v.trim() == "0");
-        if off {
-            tracing::info!("FidelityFX: the upscaler is made without its own exposure");
+        let set = std::env::var("VICTORY_FSR_AUTO_EXPOSURE").unwrap_or_default();
+        match set.trim() {
+            "0" => {
+                tracing::info!("FidelityFX: the upscaler is made without its own exposure");
+                true
+            }
+            "" | "1" => false,
+            other => {
+                tracing::warn!(
+                    value = other,
+                    "VICTORY_FSR_AUTO_EXPOSURE ignored: only 0 turns the upscaler's own exposure off"
+                );
+                false
+            }
         }
-        off
     })
 }
 
@@ -425,15 +435,23 @@ fn without_auto_exposure() -> bool {
 fn pre_exposure() -> Option<f32> {
     static PRE: OnceLock<Option<f32>> = OnceLock::new();
     *PRE.get_or_init(|| {
-        let pre: f32 = std::env::var("VICTORY_FSR_PRE_EXPOSURE")
-            .ok()?
-            .trim()
-            .parse()
-            .ok()?;
-        (pre.is_finite() && pre > 0.0).then(|| {
-            tracing::info!(pre, "FidelityFX: pre-exposure set");
-            pre
-        })
+        let set = std::env::var("VICTORY_FSR_PRE_EXPOSURE").unwrap_or_default();
+        let set = set.trim();
+        if set.is_empty() {
+            return None;
+        }
+        let pre = set
+            .parse::<f32>()
+            .ok()
+            .filter(|pre| pre.is_finite() && *pre > 0.0);
+        match pre {
+            Some(pre) => tracing::info!(pre, "FidelityFX: pre-exposure set"),
+            None => tracing::warn!(
+                value = set,
+                "VICTORY_FSR_PRE_EXPOSURE ignored: it takes a number above 0 (0 does not turn it off); the title's own is kept"
+            ),
+        }
+        pre
     })
 }
 
