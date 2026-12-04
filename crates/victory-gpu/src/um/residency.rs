@@ -1156,19 +1156,19 @@ pub(super) fn reads_line() -> Option<String> {
                 } else {
                     ""
                 },
-                n[0] * K64 >> 20,
-                n[1] * K64 >> 20,
-                n[2] * K64 >> 20,
-                n[3] * K64 >> 20,
+                (n[0] * K64) >> 20,
+                (n[1] * K64) >> 20,
+                (n[2] * K64) >> 20,
+                (n[3] * K64) >> 20,
             );
         }
     }
     Some(format!(
         "page residency, the card's reads of the pages on the card: {} MB marked as read since they came there, {} MB never marked but pointed at by address, {} MB shown at a title address and neither, {} MB shown at no title address; pools (the same four, MB):{text}",
-        all[0] * K64 >> 20,
-        all[1] * K64 >> 20,
-        all[2] * K64 >> 20,
-        all[3] * K64 >> 20,
+        (all[0] * K64) >> 20,
+        (all[1] * K64) >> 20,
+        (all[2] * K64) >> 20,
+        (all[3] * K64) >> 20,
     ))
 }
 
