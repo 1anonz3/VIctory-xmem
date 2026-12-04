@@ -2217,13 +2217,17 @@ fn gather_lap(idle_ms: u64, age: u64) -> Option<Vec<Idle>> {
     let mut lap = LAP.lock().unwrap_or_else(|e| e.into_inner());
     let (from, idle) = lap.get_or_insert_with(|| (0, Vec::new()));
     let mut stopped = None;
-    {
-        let members = sweep_members();
-        for (n, &at) in members.range(*from..).enumerate() {
-            if n % 256 == 255 && began.elapsed().as_micros() >= LAP_US {
-                stopped = Some(at);
-                break;
-            }
+    loop {
+        // The members are copied out a few at a time and their lock let
+        // go before any texture's `made` is taken: `want_level`,
+        // `take_idle` and `hosted` take `made` first and the members
+        // second. The table of textures the caller holds keeps them alive
+        // (`Drop for Resource` takes a texture out of both under it).
+        let chunk: Vec<usize> = sweep_members().range(*from..).take(256).copied().collect();
+        let Some(&last) = chunk.last() else {
+            break;
+        };
+        for &at in &chunk {
             // SAFETY: as in `take_idle`.
             let r = unsafe { &*(at as *const Resource) };
             let used = r.host.used.load(Relaxed);
@@ -2250,6 +2254,14 @@ fn gather_lap(idle_ms: u64, age: u64) -> Option<Vec<Idle>> {
                 piece: host.piece,
             });
         }
+        if chunk.len() < 256 {
+            break;
+        }
+        if began.elapsed().as_micros() >= LAP_US {
+            stopped = Some(last + 1);
+            break;
+        }
+        *from = last + 1;
     }
     if let Some(at) = stopped {
         *from = at;
