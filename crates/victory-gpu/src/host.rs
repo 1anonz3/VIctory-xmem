@@ -8292,6 +8292,26 @@ impl Host {
                 Ok(p) => Some(p),
                 Err(e) => {
                     tracing::warn!(error = %e, "no swap chain");
+                    // SteamOS game mode: Steam's environment can leave the gamescope
+                    // Wayland WSI switched on, and the surface then never becomes a
+                    // swap chain. The only symptom is this warn repeating, so name the
+                    // suspect once instead of leaving it to guesswork.
+                    static SAID_WSI: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    let wsi_active = std::env::var("ENABLE_GAMESCOPE_WSI")
+                        .map(|v| v != "0")
+                        .unwrap_or(false)
+                        || std::env::var_os("GAMESCOPE_WAYLAND_DISPLAY").is_some();
+                    if wsi_active
+                        && !SAID_WSI.swap(true, std::sync::atomic::Ordering::Relaxed)
+                    {
+                        tracing::warn!(
+                            "the gamescope Wayland/WSI path is active (ENABLE_GAMESCOPE_WSI / \
+                             GAMESCOPE_WAYLAND_DISPLAY); if this warn repeats, launch with \
+                             ENABLE_GAMESCOPE_WSI=0 and GAMESCOPE_WAYLAND_DISPLAY unset — \
+                             see docs/STEAMOS.md"
+                        );
+                    }
                     return None;
                 }
             };
