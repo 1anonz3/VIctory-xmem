@@ -2631,7 +2631,6 @@ mod tests {
         assert_eq!(exit.insts[0].read(Reg::S(2)), Some(lp_s2));
     }
 
-<<<<<<< HEAD
     fn assert_valid_ssa(p: &Program) {
         let order = reverse_postorder(&p.blocks);
         assert_eq!(
