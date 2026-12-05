@@ -5514,6 +5514,61 @@ mod tests {
         }
     }
 
+    #[test]
+    #[ignore = "native hashed descriptor lock timing"]
+    fn made_lock_hashed_benchmark() {
+        use std::{sync::Barrier, time::Instant};
+
+        const SLOTS: usize = 1 << 20;
+        const OPS: usize = 100_000;
+        let maximum = std::thread::available_parallelism().unwrap().get().min(8);
+        let mut compact = Made::new(SLOTS);
+        compact.locks = MadeLocks::new(false);
+        let padded = Made::new(SLOTS);
+        let run = |made: &Made, workers: usize, interleaved: bool| {
+            let ready = Barrier::new(workers + 1);
+            let mut start = Instant::now();
+            std::thread::scope(|scope| {
+                for worker in 0..workers {
+                    let ready = &ready;
+                    scope.spawn(move || {
+                        ready.wait();
+                        for i in 0..OPS {
+                            let index = if interleaved { i * workers + worker }
+                                else { worker * (SLOTS / workers) + i };
+                            let index = index as u32;
+                            let _held = made.lock(index);
+                            made.set(index, i as u64 + 1);
+                        }
+                    });
+                }
+                start = Instant::now();
+                ready.wait();
+            });
+            let elapsed = start.elapsed().as_nanos();
+            for worker in 0..workers {
+                for i in [0, OPS / 2, OPS - 1] {
+                    let index = if interleaved { i * workers + worker }
+                        else { worker * (SLOTS / workers) + i };
+                    assert_eq!(made.get(index as u32), Some(i as u64 + 1));
+                }
+            }
+            elapsed
+        };
+        for workers in [1, 2, 4, 8].into_iter().filter(|&n| n <= maximum) {
+            for interleaved in [false, true] {
+                run(&compact, workers, interleaved);
+                run(&padded, workers, interleaved);
+                for block in 0..8 {
+                    let order = if block % 2 == 0 { [false, true, true, false] }
+                        else { [true, false, false, true] };
+                    let times = order.map(|p| run(if p { &padded } else { &compact }, workers, interleaved));
+                    println!("MADE_HASHED_BENCH workers={workers} interleaved={interleaved} block={block} order={order:?} ns={times:?}");
+                }
+            }
+        }
+    }
+
     /// Every host sampler heap backs all 2,048 hardware descriptors and
     /// reserves slot 2,047 as a null sentinel so `umin(index, 2047)` in
     /// `victory-shader` never reads past smaller title sampler heaps.
