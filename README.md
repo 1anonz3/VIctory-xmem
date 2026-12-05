@@ -301,8 +301,8 @@ container**, not on the host:
 sudo pacman -S --needed libpulse alsa-lib alsa-plugins gst-plugins-base-libs gst-plugins-good
 ```
 
-If it still hangs, run `VERBOSE=1 ./run.sh play` to retain Wine's diagnostic
-messages and check for audio-driver or missing-library errors. This is one
+If it still hangs, run `VERBOSE=1 WINEDEBUG=warn+all ./run.sh play` to retain Wine's
+diagnostic messages and check for audio-driver or missing-library errors. This is one
 confirmed cause of an infinite loading screen, not a fix for every such hang.
 
 ## Patches
