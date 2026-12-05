@@ -1032,12 +1032,11 @@ impl State {
         } else if self.read_host_input && mouse::enabled() {
             self.steer.smooth(mouse::read(&keys), now, key_steer_ms())
         } else {
-            self.steer
-                .smooth(
-                    merged(fallback_for(&keys, self.read_host_input && pc_kbm()), mouse),
-                    now,
-                    key_steer_ms(),
-                )
+            self.steer.smooth(
+                merged(fallback_for(&keys, self.read_host_input && pc_kbm()), mouse),
+                now,
+                key_steer_ms(),
+            )
         };
         #[cfg(not(windows))]
         let stand_in = self.steer.smooth(
