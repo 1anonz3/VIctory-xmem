@@ -19445,19 +19445,31 @@ mod tests {
 
     #[test]
     fn guest_page_offset_proof_preserves_the_full_page_number() {
+        let (mut accepted, mut rejected) = (0, 0);
         for bits in 0..=32 {
             let mask = ((1u64 << bits) - 1) as u32;
             for base in [0u64, 0xffff, 0xffff_fffc, 0x12_ffff_ffff, u64::MAX] {
                 for align in [0, 4, 12, 0xffff] {
                     let address = (base & !u64::from(mask)) | u64::from(align & mask);
                     for offset in [i32::MIN, -65536, -4, 0, 4, 28, 64, 65536, i32::MAX] {
-                        if super::stays_on_guest_page(bits, address as u32, offset) {
+                        let proven = super::stays_on_guest_page(bits, address as u32, offset);
+                        // independent reference: both ends of the aligned band
+                        // must keep the same page for every compatible base.
+                        let span = 1i64 << bits.min(16);
+                        let position = (address % span as u64) as i64;
+                        let expected = (position + i64::from(offset)).div_euclid(span) == 0;
+                        assert_eq!(proven, expected, "bits={bits}, address={address:#x}, offset={offset}");
+                        if proven {
+                            accepted += 1;
                             assert_eq!(address >> 16, address.wrapping_add_signed(i64::from(offset)) >> 16);
+                        } else {
+                            rejected += 1;
                         }
                     }
                 }
             }
         }
+        assert!(accepted > 0 && rejected > 0);
         assert!(super::stays_on_guest_page(6, 32, -4));
         assert!(!super::stays_on_guest_page(6, 0, -4));
         assert!(!super::stays_on_guest_page(16, 65532, 4));
