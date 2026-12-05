@@ -5469,6 +5469,51 @@ mod tests {
         }
     }
 
+    #[test]
+    #[ignore = "explicit synthetic CPU timing audit"]
+    fn made_lock_padding_benchmark() {
+        use std::{hint::black_box, sync::Barrier, time::Instant};
+
+        let workers = std::thread::available_parallelism().unwrap().get().min(8);
+        assert!(workers >= 2, "requires at least two logical CPUs");
+        let run = |locks: &MadeLocks, spread: bool| {
+            let ready = Barrier::new(workers + 1);
+            let mut start = Instant::now();
+            std::thread::scope(|scope| {
+                for worker in 0..workers {
+                    let ready = &ready;
+                    scope.spawn(move || {
+                        let stripe = if spread { worker * 128 } else { worker };
+                        let lock = locks.at(stripe);
+                        ready.wait();
+                        for _ in 0..250_000 {
+                            let held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            black_box(&held);
+                        }
+                    });
+                }
+                start = Instant::now();
+                ready.wait();
+            });
+            start.elapsed().as_nanos()
+        };
+        let compact = MadeLocks::new(false);
+        let padded = MadeLocks::new(true);
+        for spread in [false, true] {
+            run(&compact, spread);
+            run(&padded, spread);
+            for block in 0..6 {
+                let order = if block % 2 == 0 {
+                    [false, true, true, false]
+                } else {
+                    [true, false, false, true]
+                };
+                let times = order.map(|p| run(if p { &padded } else { &compact }, spread));
+                println!("MADE_TIMES workers={workers} spread={spread} block={block} order={order:?} ns={times:?}");
+            }
+        }
+    }
+
     /// Every host sampler heap backs all 2,048 hardware descriptors and
     /// reserves slot 2,047 as a null sentinel so `umin(index, 2047)` in
     /// `victory-shader` never reads past smaller title sampler heaps.
