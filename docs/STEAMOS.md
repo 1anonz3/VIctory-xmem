@@ -78,6 +78,17 @@ command line, e.g. `amdgpu.gttsize=16384 ttm.pages_limit=4194304`, and verify wi
 `cat /sys/class/drm/card0/device/mem_info_gtt_total`.
 
 On SteamOS the live boot configuration is the ESP's `/efi/EFI/steamos/grub.cfg`
-(root-owned; the kernel lines are indented `steamenv_boot   linux …`). Patch it
-with `sudo`, keeping a backup, and check `/proc/cmdline` after the reboot — Valve
-regenerates that file on system updates.
+(root-owned; the kernel lines are indented `steamenv_boot   linux …`). `/etc/default/grub`
+is **not** read by this boot path and `grub-mkconfig` writes nothing that gets used, so edit the
+ESP file directly, keeping a backup:
+
+```sh
+sudo cp /efi/EFI/steamos/grub.cfg /efi/EFI/steamos/grub.cfg.bak
+sudo sed -i 's/^\([[:space:]]*steamenv_boot[[:space:]]\+linux.*\)$/\1 amdgpu.gttsize=16384 ttm.pages_limit=4194304/' \
+  /efi/EFI/steamos/grub.cfg
+sudo grep -n gttsize /efi/EFI/steamos/grub.cfg   # one hit per boot entry, or the sed matched nothing
+```
+
+The indentation matters: a pattern anchored on `^linux` matches zero lines and reports success.
+After the reboot check `/proc/cmdline` (not the file) for the arguments — Valve regenerates the
+file on system updates, so re-apply after one.
