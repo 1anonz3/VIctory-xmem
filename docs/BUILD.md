@@ -28,6 +28,15 @@ The list above contains executable names, not package names. For Debian/Ubuntu
 | `systemd-run`, `unshare` | `systemd`, `util-linux` |
 | Python virtual environments | `python3-venv` |
 
+Some Debian/Ubuntu LLVM packages install the unversioned Windows tools only
+inside the versioned LLVM bin directory. If `clang-cl`, `lld-link` or
+`llvm-lib` is still missing after installing the packages, add that directory
+to your PATH (with the matching LLVM packages installed):
+
+```sh
+export PATH="$(dirname "$(readlink -f "$(command -v clang)")"):$PATH"
+```
+
 Install Rust through [rustup](https://rustup.rs/) and open a new shell before
 running setup. The checkout selects its pinned Rust toolchain automatically.
 
