@@ -1,6 +1,4 @@
-//! The shadow classifier and cascade pass share a scalar unsigned tile-flag UAV.
-
-pub const REVISION: &str = "shadow-tile-u32-2";
+//! The shadow passes use scalar unsigned tile flags and cascade indices.
 
 pub(super) fn accesses_tile_list(place: Option<(u8, u32)>) -> bool {
     // Both programs bind their R32_UINT view at table 0, dword 480.
@@ -24,4 +22,11 @@ pub fn applies_to_hash(hash: &[u8]) -> bool {
 pub fn applies_to(container: &[u8]) -> bool {
     matches!(container.len(), 9_412 | 15_072)
         && applies_to_hash(blake3::hash(container).as_bytes())
+}
+
+pub fn revision(container: &[u8]) -> Option<&'static str> {
+    applies_to(container).then(|| match container.len() {
+        15_072 => "shadow-tile-uint-srv-3",
+        _ => "shadow-tile-u32-2",
+    })
 }

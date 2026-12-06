@@ -17819,14 +17819,21 @@ impl<'a> Lower<'a> {
             }
         }
         let c = self.cur;
-        let uint_tile_list = typed
-            && !d16
-            && self.cascade_tiles
-            && super::cascade_tiles::accesses_tile_list(self.table_place(src));
+        let shadow_place = (typed && !d16 && self.cascade_tiles)
+            .then(|| self.table_place(src))
+            .flatten();
+        let uint_tile_list = super::cascade_tiles::accesses_tile_list(shadow_place);
+        // The cascade reads a scalar R32_UINT SRV at table 0, dword 40.
+        let uint_shadow_srv = count == 1
+            && inst.machine.offset == 0x0a4c
+            && shadow_place == Some((0, 40))
+            && !store
+            && atomic.is_none();
+        let uint_buffer_load = uint_tile_list || uint_shadow_srv;
         let uav = uint_tile_list
             || store
             || atomic.is_some()
-            || used.is_some_and(|u| u.kind == ResourceType::Uav);
+            || (!uint_shadow_srv && used.is_some_and(|u| u.kind == ResourceType::Uav));
         let mut u = if uav { 0x1000 } else { 0 };
         if uav && !typed && self.entry(src).is_some_and(|e| self.coherent.contains(&e)) {
             u |= 0x4000;
@@ -18199,8 +18206,8 @@ impl<'a> Lower<'a> {
                 self.s.flags |= flags::TYPED_UAV_LOADS;
             }
             let index = index.unwrap_or(self.s.m.i32(0));
-            if halves || uint_tile_list {
-                let component = if uint_tile_list { 0x105 } else { 0x405 };
+            if halves || uint_buffer_load {
+                let component = if uint_buffer_load { 0x105 } else { 0x405 };
                 let h = self.handle(site, src, false, (10 | u, component))?;
                 let i32t = self.s.t.i32;
                 let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
@@ -18318,7 +18325,11 @@ impl<'a> Lower<'a> {
         }
         for k in 0..count {
             let x = self.s.m.extract(c, r, k);
-            let x = if halves || uint_tile_list { x } else { self.as_int(x) };
+            let x = if halves || uint_buffer_load {
+                x
+            } else {
+                self.as_int(x)
+            };
             self.write(inst, Reg::V(reg + k as u8), x, guard);
         }
         Ok(())
