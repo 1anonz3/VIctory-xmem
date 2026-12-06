@@ -1,7 +1,7 @@
 //! The shadow passes use scalar unsigned tile flags and cascade indices.
 
 pub(super) fn accesses_tile_list(place: Option<(u8, u32)>) -> bool {
-    // Both programs bind their R32_UINT view at table 0, dword 480.
+    // The classified programs bind their R32_UINT view at table 0, dword 480.
     place == Some((0, 480))
 }
 
@@ -16,17 +16,32 @@ pub fn applies_to_hash(hash: &[u8]) -> bool {
         0x6e, 0x00, 0x42, 0x86, 0xec, 0x35, 0xf4, 0x7c, 0x5e, 0x9a, 0xb7, 0x1c, 0x59, 0x15, 0x5a,
         0xee, 0xc2,
     ];
-    hash == CASCADE || hash == CLASSIFIER
+    const RASTER_CLASSIFIER: [u8; 32] = [
+        0x67, 0x35, 0x38, 0x10, 0x41, 0x7f, 0x6c, 0x19, 0x87, 0x32, 0x5b, 0xd3, 0x0a, 0xfc, 0x83,
+        0x9f, 0x1a, 0x43, 0xf8, 0x93, 0xdd, 0x38, 0x92, 0xf9, 0xb8, 0xc7, 0xa7, 0x46, 0x13, 0x73,
+        0xe8, 0x42,
+    ];
+    const RASTER_CLASSIFIER_WITH_STORE: [u8; 32] = [
+        0x4e, 0x9b, 0x58, 0xcc, 0x63, 0x7d, 0x92, 0x72, 0x02, 0x2e, 0x14, 0x11, 0x4d, 0x06, 0x4f,
+        0x25, 0x91, 0xbf, 0x4c, 0x11, 0xb1, 0x8a, 0x20, 0x28, 0xa8, 0x1c, 0xc9, 0xc7, 0x02, 0x1e,
+        0x29, 0x6a,
+    ];
+    hash == CASCADE
+        || hash == CLASSIFIER
+        || hash == RASTER_CLASSIFIER
+        || hash == RASTER_CLASSIFIER_WITH_STORE
 }
 
 pub fn applies_to(container: &[u8]) -> bool {
-    matches!(container.len(), 9_412 | 15_072)
-        && applies_to_hash(blake3::hash(container).as_bytes())
+    revision(container).is_some()
 }
 
 pub fn revision(container: &[u8]) -> Option<&'static str> {
-    applies_to(container).then(|| match container.len() {
+    let revision = match container.len() {
         15_072 => "shadow-tile-uint-srv-3",
-        _ => "shadow-tile-u32-2",
-    })
+        9_412 => "shadow-tile-u32-2",
+        3_488 | 3_528 => "shadow-raster-tile-u32-1",
+        _ => return None,
+    };
+    applies_to_hash(blake3::hash(container).as_bytes()).then_some(revision)
 }
