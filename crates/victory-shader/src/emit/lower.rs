@@ -17820,8 +17820,9 @@ impl<'a> Lower<'a> {
         }
         let c = self.cur;
         let uint_tile_list = typed
+            && !d16
             && self.cascade_tiles
-            && super::cascade_tiles::accesses_tile_list(inst.machine.offset);
+            && super::cascade_tiles::accesses_tile_list(self.table_place(src));
         let uav = uint_tile_list
             || store
             || atomic.is_some()

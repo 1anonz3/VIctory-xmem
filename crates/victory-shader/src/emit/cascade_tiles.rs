@@ -1,11 +1,10 @@
-//! The cascade compute pass's tile-list UAV stores packed 32-bit integers.
+//! The shadow classifier and cascade pass share a scalar unsigned tile-flag UAV.
 
-pub const REVISION: &str = "cascade-tile-u32-1";
+pub const REVISION: &str = "shadow-tile-u32-2";
 
-pub(super) fn accesses_tile_list(offset: usize) -> bool {
-    // The pair of accesses through table 0 + 0x780. The other typed loads
-    // use different descriptors.
-    matches!(offset, 0x7e44 | 0x7e68)
+pub(super) fn accesses_tile_list(place: Option<(u8, u32)>) -> bool {
+    // Both programs bind their R32_UINT view at table 0, dword 480.
+    place == Some((0, 480))
 }
 
 pub fn applies_to_hash(hash: &[u8]) -> bool {
@@ -14,9 +13,15 @@ pub fn applies_to_hash(hash: &[u8]) -> bool {
         0xc1, 0xb4, 0x1b, 0x53, 0x56, 0x39, 0x95, 0xfa, 0x56, 0x3f, 0x84, 0xf3, 0x58, 0x6d, 0x84,
         0x64, 0x6f,
     ];
-    hash == CASCADE
+    const CLASSIFIER: [u8; 32] = [
+        0x99, 0x91, 0xe2, 0x9f, 0xea, 0xa2, 0x6e, 0x3e, 0xd4, 0x56, 0x62, 0x4d, 0xc3, 0xf9, 0x78,
+        0x6e, 0x00, 0x42, 0x86, 0xec, 0x35, 0xf4, 0x7c, 0x5e, 0x9a, 0xb7, 0x1c, 0x59, 0x15, 0x5a,
+        0xee, 0xc2,
+    ];
+    hash == CASCADE || hash == CLASSIFIER
 }
 
 pub fn applies_to(container: &[u8]) -> bool {
-    container.len() == 15072 && applies_to_hash(blake3::hash(container).as_bytes())
+    matches!(container.len(), 9_412 | 15_072)
+        && applies_to_hash(blake3::hash(container).as_bytes())
 }
