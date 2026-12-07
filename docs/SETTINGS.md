@@ -165,6 +165,7 @@ mentioned in its header. Diagnostics settings are listed under
 | `VICTORY_MOUSE_INVERT_Y=1` | Inverts mouse Y |
 | `VICTORY_HAPTICS_LOG=1` | Logs haptic levels |
 | `VICTORY_BENCH_MINUTES` | Benchmark length: 1 to 240, default 5 |
+| `VICTORY_AUTO_ENTER=1` | A plain play run taps Enter for the first minutes too (the same tap benchmarks and first runs use to get past the start screens); the taps stop as soon as real content renders |
 | `VICTORY_METER_OCCLUDED=1` | The frame meter also counts frames the swap chain did not show because the window is covered, for timing runs behind other windows. Off by default |
 | `VICTORY_BENCH_ROUTE` | `downtown`, or the experimental `drive`: a route for benchmark runs; see [Benchmark routes](../README.md#benchmark-routes). Off without it |
 | `VICTORY_BENCH_GROUND_WAIT` | Ground streaming timeout before route start, 60–300 seconds, default 60; use the same value in both A/B arms. The existing overall 600-second benchmark route-start limit is unchanged. |
